@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import DeviceToolbar from './components/DeviceToolbar.vue'
 import StreamStage from './components/StreamStage.vue'
-import type { DecoderKind } from './decoders/types'
+import { canUseWebCodecs, type DecoderKind } from './decoders/types'
 import {
   WS_FLAG_CONFIG,
   WS_FLAG_KEYFRAME,
@@ -24,6 +24,7 @@ const bitRate = ref(4000000)
 const maxFps = ref(60)
 const preferredDecoder = ref<'auto' | DecoderKind>('auto')
 const activeDecoder = ref<DecoderKind>('webcodecs')
+const webCodecsSupported = canUseWebCodecs()
 
 const streamState = ref<'idle' | 'connecting' | 'streaming' | 'stopped' | 'error'>('idle')
 const statusMessage = ref('请选择设备并开始投屏')
@@ -262,7 +263,9 @@ onBeforeUnmount(() => {
         </select>
         <select v-model="preferredDecoder" class="select-sm" title="视频解码器">
           <option value="auto">自动解码</option>
-          <option value="webcodecs">WebCodecs</option>
+          <option value="webcodecs" :disabled="!webCodecsSupported">
+            {{ webCodecsSupported ? 'WebCodecs' : 'WebCodecs (需HTTPS)' }}
+          </option>
           <option value="mse">MSE (HTTP)</option>
         </select>
 

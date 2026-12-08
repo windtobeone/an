@@ -32,6 +32,7 @@ let frameCounter = 0
 let fpsTimer: number | null = null
 let lastKeyframeReqMs = 0
 let pasteFocusTimer: number | null = null
+let lastConfigPayload: Uint8Array | null = null
 
 function requestKeyframeThrottled() {
   const now = Date.now()
@@ -81,9 +82,19 @@ function setupDecoder() {
   adapter = kind === 'webcodecs' ? new WebCodecsDecoderAdapter(callbacks) : new MSEDecoderAdapter(callbacks)
   adapter.init(host, props.width || 1080, props.height || 2400)
   emit('decoder-change', kind)
+
+  // Replay cached SPS/PPS and request a fresh IDR frame when switching decoders mid-stream.
+  if (props.streamState === 'streaming' && lastConfigPayload) {
+    adapter.feedPacket(true, false, 0, lastConfigPayload)
+    lastKeyframeReqMs = Date.now()
+    emit('control', { type: 'action', name: 'reset_video' })
+  }
 }
 
 function feedVideoPacket(isConfig: boolean, isKeyFrame: boolean, ptsUs: number, payload: Uint8Array) {
+  if (isConfig) {
+    lastConfigPayload = new Uint8Array(payload)
+  }
   adapter?.feedPacket(isConfig, isKeyFrame, ptsUs, payload)
 }
 
@@ -216,6 +227,15 @@ function onPasteCatcherInput() {
   }
   restoreStageFocus()
 }
+
+watch(
+  () => props.streamState,
+  (state) => {
+    if (state === 'idle' || state === 'stopped' || state === 'error') {
+      lastConfigPayload = null
+    }
+  }
+)
 
 watch(effectiveDecoderKind, () => {
   setupDecoder()

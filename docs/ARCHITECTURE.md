@@ -256,9 +256,10 @@
 ### 5.2 网关与解码自适应策略
 
 - **Caddy 网关**：同时对外提供 `HTTPS_PORT`（默认 `18443` -> 容器 `8443`，HTTPS 自签本地 CA / On-Demand TLS）与 `HTTP_PORT`（默认 `18080` -> 容器 `8080`，HTTP）入口；自动代理 `/api/*`、`/ws/*` 及静态前端资源，并对 `/ws/*` 禁用缓冲（`flush_interval -1`）。
-- **前端解码器自动选择**：
+- **前端解码器自动选择与热切换**：
   1. 检测 `window.isSecureContext && typeof VideoDecoder !== 'undefined'`：优先使用 **WebCodecs (`VideoDecoder`)**，通过解析 H.264 SPS NAL 计算精确 `avc1.PPCCLL` Codec String，并自动合并 SPS/PPS + IDR 送入硬件解码渲染至 `<canvas>`。
-  2. 否则（或用户手动切换）：降级至 **MSE (`jmuxer`)**，将 H.264 Annex-B 实时封装为 fMP4 送入 `<video>` 播放。
+  2. 否则（或用户手动切换）：降级至 **MSE (`jmuxer`)**，将 H.264 Annex-B 实时封装为 fMP4 送入 `<video>` 播放（非安全上下文下禁用 `WebCodecs` 选项并提示需 HTTPS）。
+  3. **运行中热切换**：`StreamStage` 缓存最新 `SPS/PPS` 配置帧；当用户在投屏过程中切换 `WebCodecs` / `MSE` 时，立即向新解码器回放缓存配置帧并下发 `reset_video` 请求新 IDR 关键帧，无需停止重连即可恢复画面。
 
 ### 5.3 容器默认 USB 直通策略
 
