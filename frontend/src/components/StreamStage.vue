@@ -189,6 +189,7 @@ function onKeyUp(e: KeyboardEvent) {
 function onPaste(e: ClipboardEvent) {
   const text = e.clipboardData?.getData('text/plain')
   e.preventDefault()
+  e.stopPropagation()
   restoreStageFocus()
   if (text) {
     emit('control', { type: 'clipboard', text, paste: true })
@@ -305,12 +306,15 @@ defineExpose({ feedVideoPacket })
 
 .paste-catcher {
   position: fixed;
-  left: -9999px;
+  left: 0;
   top: 0;
-  width: 1px;
-  height: 1px;
+  width: 2px;
+  height: 2px;
+  padding: 0;
+  border: 0;
   opacity: 0;
   pointer-events: none;
+  z-index: -1;
 }
 
 .phone-frame {

@@ -296,6 +296,9 @@ func (h *Handler) handleStatic(w http.ResponseWriter, r *http.Request) {
 
 	target := filepath.Join(staticDir, cleanPath)
 	if info, err := os.Stat(target); err == nil && !info.IsDir() {
+		if cleanPath == "index.html" {
+			w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+		}
 		http.ServeFile(w, r, target)
 		return
 	}
@@ -306,6 +309,7 @@ func (h *Handler) handleStatic(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "frontend build not found")
 		return
 	}
+	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
 	http.ServeFile(w, r, indexFile)
 }
 

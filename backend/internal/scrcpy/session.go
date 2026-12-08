@@ -495,6 +495,7 @@ func (s *Session) HandleClientMessage(raw []byte) error {
 		if msg.Paste != nil {
 			paste = *msg.Paste
 		}
+		log.Printf("[scrcpy:%s] clipboard msg len=%d paste=%v", s.serial, len(msg.Text), paste)
 		return s.writeControl(EncodeSetClipboard(seq, paste, msg.Text))
 	case "action":
 		return s.handleAction(msg.Name)
