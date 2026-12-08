@@ -1,0 +1,256 @@
+# Android Web Debugger 开发架构与 API 契约文档
+
+> 本文档为项目的唯一事实源（Single Source of Truth）。前后端实现、网关配置及容器编排必须与本文档保持 100% 同步。
+
+---
+
+## 1. 系统目标与总体架构
+
+构建一个面向无桌面环境（Headless Linux / VMware 虚拟机）的**轻量级容器化 Android Web 调试平台**：
+- 在用户浏览器中实时低延迟预览 Android 设备屏幕（基于 `scrcpy-server v5.0.1` + H.264 硬件编码）。
+- 在浏览器中通过鼠标、滚轮、键盘及快捷工具栏直接操控设备（毫秒级 `scrcpy` 控制协议注入）。
+- 内网自适应传输与解码：**Caddy 自签 HTTPS + WebCodecs (`VideoDecoder`) 硬解**为主通道，同时兼容 **HTTP + MSE (`jmuxer` fMP4)** 自动降级。
+- 同一套容器镜像通过环境变量无缝切换三种 ADB 接入模式：**无线 ADB**、**宿主机 ADB Socket 代理**、**容器 USB 直通**。
+
+### 1.1 数据流拓扑
+
+```text
++---------------------------+        HTTPS / WSS (443)        +---------------------+
+|  Browser (Vue 3 + TS)     | <=============================> |  Caddy Reverse Proxy|
+|  - WebCodecs VideoDecoder |        HTTP  / WS  (8080)       |  (Auto Self-Signed) |
+|  - MSE (jmuxer) Fallback  |                                 +----------+----------+
+|  - Input / Clipboard UI   |                                            | HTTP/WS (8080)
++---------------------------+                                 +----------v----------+
+                                                              |  Go Backend Service |
+                                                              |  - REST & WS Gateway|
+                                                              |  - scrcpy Demuxer   |
+                                                              |  - ADB Manager      |
+                                                              +----------+----------+
+                                                                         |
+                                     +-----------------------------------+-----------------------------------+
+                                     |                                   |                                   |
+                          [Mode 1: 无线 ADB]                 [Mode 2: 宿主机 ADB 代理]          [Mode 3: USB 直通]
+                      adb connect <IP>:<PORT>            ADB_SERVER_SOCKET=tcp:<HOST>:5037     /dev/bus/usb + privileged
+                                     |                                   |                                   |
+                                     +-----------------------------------+-----------------------------------+
+                                                                         |
+                                                                         v  ADB Forward TCP Tunnel
+                                                              +---------------------+
+                                                              |   Android Device    |
+                                                              |  scrcpy-server.jar  |
+                                                              |  (MediaCodec H.264) |
+                                                              +---------------------+
+```
+
+---
+
+## 2. 目录结构规范
+
+```text
+/root/an
+├── docs/
+│   └── ARCHITECTURE.md          # 开发架构与 API 契约文档（本文档）
+├── backend/
+│   ├── go.mod
+│   ├── go.sum
+│   ├── cmd/server/main.go       # 服务入口、路由装配、静态资源托管与优雅退出
+│   └── internal/
+│       ├── api/
+│       │   ├── handler.go       # REST API 与 WebSocket 网关处理器
+│       │   └── handler_test.go  # API 与协议端到端单元测试
+│       ├── config/
+│       │   └── config.go        # 环境变量配置加载
+│       ├── adb/
+│       │   └── manager.go       # ADB 命令封装（设备发现、无线连接、push、forward、截图）
+│       └── scrcpy/
+│           ├── protocol.go      # scrcpy v5.0.1 线协议常量、帧头解析与控制指令序列化
+│           ├── protocol_test.go # 二进制协议编解码单元测试
+│           └── session.go       # 单设备 scrcpy-server 进程与双 Socket 会话管理
+├── frontend/
+│   ├── package.json
+│   ├── tsconfig.json
+│   ├── vite.config.ts
+│   ├── index.html
+│   ├── src/
+│   │   ├── main.ts
+│   │   ├── style.css
+│   │   ├── App.vue
+│   │   ├── types/
+│   │   │   ├── protocol.ts      # 与后端严格对齐的 REST/WS 契约类型
+│   │   │   └── jmuxer.d.ts      # JMuxer TypeScript 类型声明
+│   │   ├── decoders/
+│   │   │   ├── types.ts         # 解码器统一接口
+│   │   │   ├── sps.ts           # H.264 Annex-B SPS 解析器（提取 avc1.PPCCLL）
+│   │   │   ├── webcodecs.ts     # WebCodecs VideoDecoder 硬件解码器
+│   │   │   └── mse.ts           # JMuxer fMP4 MSE 降级解码器
+│   │   ├── utils/
+│   │   │   └── inputMapper.ts   # 浏览器键鼠事件到 Android KeyCode / Touch 映射
+│   │   └── components/
+│   │       ├── StreamStage.vue  # 投屏画布与指针/键盘捕获舞台
+│   │       └── DeviceToolbar.vue# 设备控制栏、快捷物理键、中文发送与流参数面板
+├── deploy/
+│   ├── Caddyfile                # Caddy 内网自签 HTTPS + HTTP 反向代理配置
+│   ├── Dockerfile               # 多阶段构建（Node -> Go -> Alpine + android-tools + scrcpy-server）
+│   └── docker-compose.yml       # 生产/测试编排（debugger + caddy + adb_keys 持久化卷）
+└── README.md                    # 快速部署与 VMware/小米调试指南
+```
+
+---
+
+## 3. 底层 `scrcpy v5.0.1` 协议规范（Backend <-> Android）
+
+后端通过 `adb` 在设备端拉起官方 `scrcpy-server-v5.0.1`：
+- 推送路径：`/data/local/tmp/scrcpy-server.jar`
+- 启动参数：
+  ```text
+  CLASSPATH=/data/local/tmp/scrcpy-server.jar app_process / com.genymobile.scrcpy.Server 5.0.1 \
+    scid=<8位十六进制> log_level=info video=true audio=false control=true \
+    tunnel_forward=true video_codec=h264 send_device_meta=true \
+    send_frame_meta=true send_dummy_byte=true send_stream_meta=true \
+    clipboard_autosync=false stay_awake=true \
+    max_size=<MaxSize> video_bit_rate=<BitRate> max_fps=<MaxFps>
+  ```
+- ADB 隧道连接：优先通过 ADB Smartsocket 协议直接建立设备隧道（连接 `ADB_SERVER_SOCKET` 或默认 `127.0.0.1:5037`，依次发送 `host:transport:<serial>` 与 `localabstract:scrcpy_<scid>`），无需额外占用的宿主机 `adb forward` 本地端口，天然兼容容器外部 `ADB_SERVER_SOCKET` 代理模式。
+
+### 3.1 连接握手与视频流协议（`videoSocket` -> Go）
+
+1. **Dummy Byte**：连接 `videoSocket` 后，首先读取 `1` 字节（`0x00`）确认服务端就绪（未就绪则间隔 100ms 重试，最多 50 次）。
+2. **Control Socket**：随后立即连接同一端口建立 `controlSocket`（`TCP_NODELAY = true`）。
+3. **Device Meta**：从 `videoSocket` 读取 **64 字节** UTF-8 空字符填充的 `device_name`。
+4. **Codec ID**：从 `videoSocket` 读取 **4 字节**大端 `uint32`（`0x68323634` = `"h264"`）。
+5. **12 字节 Packet Header 循环**：
+   - **Session Header（当 `header[0] & 0x80 != 0`）**：
+     - `header[4:8]`：`uint32be width`
+     - `header[8:12]`：`uint32be height`
+     - `header[3] & 0x01`：`client_resized` 标志
+     - 说明：每次推流开始或手机横竖屏切换时均会发送该包，后端收到后更新会话分辨率并广播 JSON `session` 事件给前端。
+   - **Media Header（当 `header[0] & 0x80 == 0`）**：
+     - `header[0:8]`：`uint64be pts_flags`
+       - `bit 62` (`1 << 62`)：`PACKET_FLAG_CONFIG`（SPS/PPS 配置包）
+       - `bit 61` (`1 << 61`)：`PACKET_FLAG_KEY_FRAME`（IDR 关键帧）
+       - 低 61 位：`pts`（微秒）
+     - `header[8:12]`：`uint32be payload_size`
+     - 紧随其后读取 `payload_size` 字节 H.264 Annex-B 数据。
+
+### 3.2 控制消息协议（Go -> `controlSocket`）
+
+所有数值字段均为**大端序（Big-Endian）**：
+
+| Type ID | 消息名称 | 字节布局 |
+| :--- | :--- | :--- |
+| `0` | `INJECT_KEYCODE` (14B) | `u8 type(0)` + `u8 action(0=down,1=up)` + `i32 keycode` + `u32 repeat` + `u32 metastate` |
+| `1` | `INJECT_TEXT` (5+N B) | `u8 type(1)` + `u32 len` + `utf8 bytes`（限 300 字节内 ASCII） |
+| `2` | `INJECT_TOUCH_EVENT` (32B) | `u8 type(2)` + `u8 action` + `u64 pointerId` + `i32 x` + `i32 y` + `u16 width` + `u16 height` + `u16 pressure(0xffff/0)` + `u32 actionButton` + `u32 buttons` |
+| `3` | `INJECT_SCROLL_EVENT` (21B) | `u8 type(3)` + `i32 x` + `i32 y` + `u16 width` + `u16 height` + `i16 hscroll(i16fp)` + `i16 vscroll(i16fp)` + `u32 buttons` |
+| `4` | `BACK_OR_SCREEN_ON` (2B) | `u8 type(4)` + `u8 action(0=down,1=up)` |
+| `5` | `EXPAND_NOTIFICATION_PANEL` (1B) | `u8 type(5)` |
+| `7` | `COLLAPSE_PANELS` (1B) | `u8 type(7)` |
+| `9` | `SET_CLIPBOARD` (14+N B) | `u8 type(9)` + `u64 sequence` + `u8 paste(0/1)` + `u32 len` + `utf8 bytes` |
+| `10` | `SET_DISPLAY_POWER` (2B) | `u8 type(10)` + `u8 on(0=off,1=on)` |
+| `11` | `ROTATE_DEVICE` (1B) | `u8 type(11)` |
+| `17` | `RESET_VIDEO` (1B) | `u8 type(17)` |
+
+---
+
+## 4. REST 与 WebSocket API 契约（Backend <-> Frontend）
+
+### 4.1 REST API
+
+| 方法与路径 | 说明 | 请求体 / 查询参数 | 响应结构 (`application/json`) |
+| :--- | :--- | :--- | :--- |
+| `GET /api/health` | 健康检查与 ADB 服务状态 | 无 | `{"status":"ok","adbVersion":"...","adbSocket":"...","scrcpyVersion":"5.0.1"}` |
+| `GET /api/devices` | 列出当前已接入设备 | 无 | `{"devices":[{"serial":"...","state":"device\|offline\|unauthorized","model":"...","product":"...","transport":"usb\|tcp"}]}` |
+| `POST /api/devices/connect` | 主动连接无线 ADB 设备 | `{"address":"192.168.1.50:5555"}` | `{"ok":true,"message":"connected to 192.168.1.50:5555"}` |
+| `POST /api/devices/disconnect` | 断开无线 ADB 设备 | `{"address":"192.168.1.50:5555"}` | `{"ok":true,"message":"..."}` |
+| `POST /api/devices/{serial}/tcpip` | 为已连接设备开启 TCP/IP 5555 调试 | `{"port":5555}`（可选） | `{"ok":true,"ip":"192.168.1.50","port":5555}` |
+| `GET /api/devices/{serial}/screenshot` | ADB 原生截屏兜底下载 | 无 | `image/png` 二进制流 |
+
+错误统一格式（HTTP 4xx/5xx）：
+```json
+{"error": "错误描述信息"}
+```
+
+### 4.2 WebSocket 流与控制契约：`GET /ws/stream/{serial}`
+
+支持可选查询参数：`?maxSize=1080&bitRate=4000000&maxFps=60`
+
+#### A. 服务端 -> 客户端（Server -> Client）
+
+1. **Text Frame（JSON 控制/状态事件）**
+   - `session`（连接成功及每次分辨率/旋转变化时发送）：
+     ```json
+     {"type":"session","serial":"xxx","deviceName":"23049RAD8C","codec":"h264","width":1080,"height":2400}
+     ```
+   - `status`：
+     ```json
+     {"type":"status","state":"connecting|streaming|stopped|error","message":"..."}
+     ```
+
+2. **Binary Frame（H.264 视频帧，9 字节头部 + Payload）**
+   ```text
+   +--------+------------------------+----------------------------------+
+   | Byte 0 | Bytes 1..8 (uint64 BE) | Bytes 9..End                     |
+   | Flags  | PTS (microseconds)     | H.264 Annex-B NAL Unit(s)        |
+   +--------+------------------------+----------------------------------+
+   Flags bitmask:
+     0x01 (bit 0) = isConfig   (SPS / PPS 配置包)
+     0x02 (bit 1) = isKeyFrame (IDR 关键帧)
+   ```
+   > **断线/新订阅优化**：后端缓存最新的 `session` 元信息及最新 `config`（SPS/PPS）包；新客户端加入已存在的会话时，后端立即下发缓存的 `session` + `config` 并向设备发送 `RESET_VIDEO`（type 17）请求立即生成新 IDR 关键帧，保证秒开画面。
+
+#### B. 客户端 -> 服务端（Client -> Server）
+
+全部为 **Text Frame（JSON）**，坐标采用 `[0.0, 1.0]` 归一化浮点值（由后端结合当前实时的 `width x height` 映射为设备像素坐标，彻底避免横竖屏切换瞬间的坐标错位）：
+
+- `touch`：
+  ```json
+  {"type":"touch","action":"down|move|up","x":0.5,"y":0.5,"pointerId":-1,"buttons":1}
+  ```
+- `scroll`：
+  ```json
+  {"type":"scroll","x":0.5,"y":0.5,"hscroll":0,"vscroll":-2.0,"buttons":0}
+  ```
+- `key`：
+  ```json
+  {"type":"key","action":"down|up","keycode":4,"repeat":0,"metastate":0}
+  ```
+- `text`（纯 ASCII 直接注入；含非 ASCII/中文时自动走 `SET_CLIPBOARD + paste=true` 上屏）：
+  ```json
+  {"type":"text","text":"你好世界"}
+  ```
+- `clipboard`：
+  ```json
+  {"type":"clipboard","text":"复制内容","paste":true}
+  ```
+- `action`（快捷系统动作）：
+  ```json
+  {"type":"action","name":"back|home|recents|power|volume_up|volume_down|rotate|screen_off|screen_on|expand_notifications|collapse_panels|reset_video"}
+  ```
+- `config`（动态调整流参数并热重启推流）：
+  ```json
+  {"type":"config","maxSize":1080,"bitRate":4000000,"maxFps":60}
+  ```
+
+---
+
+## 5. 环境配置与部署契约
+
+### 5.1 环境变量
+
+| 变量名 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `PORT` | `8080` | Go HTTP/WS 服务监听端口 |
+| `ADB_SERVER_SOCKET` | 空 | 如配置 `tcp:host.docker.internal:5037`，则复用宿主机 `adb server` |
+| `ADB_CONNECT_ADDR` | 空 | 启动时自动 `adb connect` 的目标（如 `192.168.1.50:5555`） |
+| `SCRCPY_SERVER_PATH` | `/app/scrcpy-server.jar` | `scrcpy-server` 二进制/JAR 路径 |
+| `STATIC_DIR` | `/app/dist` | 前端构建产物静态目录 |
+| `DEFAULT_MAX_SIZE` | `1080` | 默认画面长边上限（px） |
+| `DEFAULT_BIT_RATE` | `4000000` | 默认码率（bps） |
+| `DEFAULT_MAX_FPS` | `60` | 默认帧率上限 |
+
+### 5.2 网关与解码自适应策略
+
+- **Caddy 网关**：同时对外提供 `HTTPS_PORT`（默认 `18443` -> 容器 `8443`，HTTPS 自签本地 CA / On-Demand TLS）与 `HTTP_PORT`（默认 `18080` -> 容器 `8080`，HTTP）入口；自动代理 `/api/*`、`/ws/*` 及静态前端资源，并对 `/ws/*` 禁用缓冲（`flush_interval -1`）。
+- **前端解码器自动选择**：
+  1. 检测 `window.isSecureContext && typeof VideoDecoder !== 'undefined'`：优先使用 **WebCodecs (`VideoDecoder`)**，通过解析 H.264 SPS NAL 计算精确 `avc1.PPCCLL` Codec String，并自动合并 SPS/PPS + IDR 送入硬件解码渲染至 `<canvas>`。
+  2. 否则（或用户手动切换）：降级至 **MSE (`jmuxer`)**，将 H.264 Annex-B 实时封装为 fMP4 送入 `<video>` 播放。

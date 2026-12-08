@@ -1,0 +1,697 @@
+package scrcpy
+
+import (
+	"bufio"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"math"
+	"net"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/local/android-web-debugger/internal/adb"
+)
+
+const remoteScrcpyJar = "/data/local/tmp/scrcpy-server.jar"
+
+// StreamParams configures scrcpy-server encoding settings.
+type StreamParams struct {
+	MaxSize int `json:"maxSize"`
+	BitRate int `json:"bitRate"`
+	MaxFPS  int `json:"maxFps"`
+}
+
+// SessionInfo is sent to WebSocket clients as a JSON `session` event.
+type SessionInfo struct {
+	Type       string `json:"type"`
+	Serial     string `json:"serial"`
+	DeviceName string `json:"deviceName"`
+	Codec      string `json:"codec"`
+	Width      uint32 `json:"width"`
+	Height     uint32 `json:"height"`
+}
+
+// StatusEvent is sent to WebSocket clients as a JSON `status` event.
+type StatusEvent struct {
+	Type    string `json:"type"`
+	State   string `json:"state"`
+	Message string `json:"message,omitempty"`
+}
+
+// ClientMessage represents an incoming JSON control message from the browser.
+type ClientMessage struct {
+	Type      string   `json:"type"`
+	Action    string   `json:"action,omitempty"`
+	Name      string   `json:"name,omitempty"`
+	X         float64  `json:"x,omitempty"`
+	Y         float64  `json:"y,omitempty"`
+	PointerID *int64   `json:"pointerId,omitempty"`
+	Buttons   uint32   `json:"buttons,omitempty"`
+	HScroll   float32  `json:"hscroll,omitempty"`
+	VScroll   float32  `json:"vscroll,omitempty"`
+	Keycode   int32    `json:"keycode,omitempty"`
+	Repeat    uint32   `json:"repeat,omitempty"`
+	MetaState uint32   `json:"metastate,omitempty"`
+	Text      string   `json:"text,omitempty"`
+	Paste     *bool    `json:"paste,omitempty"`
+	MaxSize   int      `json:"maxSize,omitempty"`
+	BitRate   int      `json:"bitRate,omitempty"`
+	MaxFPS    int      `json:"maxFps,omitempty"`
+}
+
+// OutgoingMessage represents either a JSON text frame or binary video frame for a WS client.
+type OutgoingMessage struct {
+	IsBinary bool
+	Data     []byte
+}
+
+// Client represents one subscribed WebSocket viewer/controller.
+type Client struct {
+	Send chan OutgoingMessage
+}
+
+// Session manages one active scrcpy-server process and its subscribed WebSocket clients.
+type Session struct {
+	serial     string
+	adbMgr     *adb.Manager
+	jarPath    string
+	params     StreamParams
+	onEmpty    func(serial string)
+
+	mu            sync.RWMutex
+	clients       map[*Client]struct{}
+	deviceName    string
+	width         uint32
+	height        uint32
+	configFrame   []byte
+	controlConn   net.Conn
+	controlMu     sync.Mutex
+	clipboardSeq  atomic.Uint64
+	streamCancel  context.CancelFunc
+	streamDone    chan struct{}
+	idleTimer     *time.Timer
+	closed        bool
+}
+
+// SessionManager coordinates per-device scrcpy sessions.
+type SessionManager struct {
+	adbMgr      *adb.Manager
+	jarPath     string
+	defaultOpts StreamParams
+
+	mu       sync.Mutex
+	sessions map[string]*Session
+}
+
+// NewSessionManager creates a SessionManager.
+func NewSessionManager(adbMgr *adb.Manager, jarPath string, defaults StreamParams) *SessionManager {
+	return &SessionManager{
+		adbMgr:      adbMgr,
+		jarPath:     jarPath,
+		defaultOpts: defaults,
+		sessions:    make(map[string]*Session),
+	}
+}
+
+// Subscribe attaches a WebSocket client to a device session, starting scrcpy-server if needed.
+func (m *SessionManager) Subscribe(serial string, opts StreamParams) (*Session, *Client) {
+	if opts.MaxSize <= 0 {
+		opts.MaxSize = m.defaultOpts.MaxSize
+	}
+	if opts.BitRate <= 0 {
+		opts.BitRate = m.defaultOpts.BitRate
+	}
+	if opts.MaxFPS <= 0 {
+		opts.MaxFPS = m.defaultOpts.MaxFPS
+	}
+
+	m.mu.Lock()
+	sess, ok := m.sessions[serial]
+	if !ok {
+		sess = &Session{
+			serial:  serial,
+			adbMgr:  m.adbMgr,
+			jarPath: m.jarPath,
+			params:  opts,
+			clients: make(map[*Client]struct{}),
+			onEmpty: m.removeSession,
+		}
+		m.sessions[serial] = sess
+	}
+	m.mu.Unlock()
+
+	client := &Client{Send: make(chan OutgoingMessage, 128)}
+	sess.addClient(client, !ok)
+	return sess, client
+}
+
+// Unsubscribe detaches a WebSocket client from its session.
+func (m *SessionManager) Unsubscribe(serial string, client *Client) {
+	m.mu.Lock()
+	sess, ok := m.sessions[serial]
+	m.mu.Unlock()
+	if !ok {
+		return
+	}
+	sess.removeClient(client)
+}
+
+func (m *SessionManager) removeSession(serial string) {
+	m.mu.Lock()
+	sess, ok := m.sessions[serial]
+	if ok {
+		delete(m.sessions, serial)
+	}
+	m.mu.Unlock()
+	if ok {
+		sess.stop()
+	}
+}
+
+func (s *Session) addClient(client *Client, startNow bool) {
+	s.mu.Lock()
+	if s.idleTimer != nil {
+		s.idleTimer.Stop()
+		s.idleTimer = nil
+	}
+	s.clients[client] = struct{}{}
+	hasActiveStream := s.streamCancel != nil
+	deviceName := s.deviceName
+	width := s.width
+	height := s.height
+	var cachedConfig []byte
+	if len(s.configFrame) > 0 {
+		cachedConfig = append([]byte(nil), s.configFrame...)
+	}
+	s.mu.Unlock()
+
+	if !hasActiveStream || startNow {
+		s.startStream()
+		return
+	}
+
+	// Joining an already-active stream: replay session metadata + SPS/PPS and request IDR.
+	if width > 0 && height > 0 {
+		s.sendJSON(client, SessionInfo{
+			Type:       "session",
+			Serial:     s.serial,
+			DeviceName: deviceName,
+			Codec:      "h264",
+			Width:      width,
+			Height:     height,
+		})
+		s.sendJSON(client, StatusEvent{Type: "status", State: "streaming"})
+		if len(cachedConfig) > 0 {
+			select {
+			case client.Send <- OutgoingMessage{IsBinary: true, Data: cachedConfig}:
+			default:
+			}
+		}
+		_ = s.writeControl(EncodeSimpleControl(MsgResetVideo))
+	} else {
+		s.sendJSON(client, StatusEvent{Type: "status", State: "connecting", Message: "Starting scrcpy stream..."})
+	}
+}
+
+func (s *Session) removeClient(client *Client) {
+	s.mu.Lock()
+	if _, ok := s.clients[client]; ok {
+		delete(s.clients, client)
+		close(client.Send)
+	}
+	empty := len(s.clients) == 0 && !s.closed
+	if empty && s.idleTimer == nil {
+		s.idleTimer = time.AfterFunc(2*time.Second, func() {
+			s.mu.RLock()
+			stillEmpty := len(s.clients) == 0
+			s.mu.RUnlock()
+			if stillEmpty && s.onEmpty != nil {
+				s.onEmpty(s.serial)
+			}
+		})
+	}
+	s.mu.Unlock()
+}
+
+func (s *Session) stop() {
+	s.mu.Lock()
+	s.closed = true
+	if s.idleTimer != nil {
+		s.idleTimer.Stop()
+		s.idleTimer = nil
+	}
+	cancel := s.streamCancel
+	done := s.streamDone
+	s.streamCancel = nil
+	s.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
+	}
+}
+
+func (s *Session) startStream() {
+	s.mu.Lock()
+	oldCancel := s.streamCancel
+	oldDone := s.streamDone
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	s.streamCancel = cancel
+	s.streamDone = done
+	params := s.params
+	s.mu.Unlock()
+
+	if oldCancel != nil {
+		oldCancel()
+	}
+	if oldDone != nil {
+		<-oldDone
+	}
+
+	s.broadcastJSON(StatusEvent{Type: "status", State: "connecting", Message: "Launching scrcpy-server on device..."})
+	go s.runStreamLoop(ctx, done, params)
+}
+
+func (s *Session) runStreamLoop(ctx context.Context, done chan struct{}, params StreamParams) {
+	defer close(done)
+
+	if err := s.adbMgr.Push(ctx, s.serial, s.jarPath, remoteScrcpyJar); err != nil {
+		s.broadcastStatusError("adb push scrcpy-server failed: " + err.Error())
+		return
+	}
+
+	scid := randomSCID()
+	socketName := "scrcpy_" + scid
+
+	cmd, logPipe, err := s.adbMgr.StartScrcpyServer(ctx, s.serial, remoteScrcpyJar, adb.ScrcpyLaunchOpts{
+		SCID:    scid,
+		MaxSize: params.MaxSize,
+		BitRate: params.BitRate,
+		MaxFPS:  params.MaxFPS,
+	})
+	if err != nil {
+		s.broadcastStatusError(err.Error())
+		return
+	}
+	defer func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+	}()
+
+	go logScrcpyOutput(s.serial, logPipe)
+
+	videoConn, controlConn, err := s.connectSockets(ctx, socketName)
+	if err != nil {
+		s.broadcastStatusError("connect scrcpy sockets failed: " + err.Error())
+		return
+	}
+	defer videoConn.Close()
+	defer func() {
+		s.controlMu.Lock()
+		if s.controlConn == controlConn {
+			s.controlConn = nil
+		}
+		s.controlMu.Unlock()
+		_ = controlConn.Close()
+	}()
+
+	s.controlMu.Lock()
+	s.controlConn = controlConn
+	s.controlMu.Unlock()
+
+	// Drain device messages from controlConn (e.g. clipboard events) so socket buffer never fills.
+	go func() {
+		_, _ = io.Copy(io.Discard, controlConn)
+	}()
+
+	deviceName, codecID, err := ReadDeviceMeta(videoConn)
+	if err != nil {
+		s.broadcastStatusError("read device metadata failed: " + err.Error())
+		return
+	}
+	if codecID != CodecIDH264 {
+		s.broadcastStatusError(fmt.Sprintf("unsupported codec id: 0x%08x", codecID))
+		return
+	}
+
+	s.mu.Lock()
+	s.deviceName = deviceName
+	s.mu.Unlock()
+
+	hdrBuf := make([]byte, PacketHeaderSize)
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		if _, err := io.ReadFull(videoConn, hdrBuf); err != nil {
+			if ctx.Err() == nil {
+				s.broadcastJSON(StatusEvent{Type: "status", State: "stopped", Message: "Video stream ended: " + err.Error()})
+			}
+			return
+		}
+
+		hdr, err := ParsePacketHeader(hdrBuf)
+		if err != nil {
+			s.broadcastStatusError(err.Error())
+			return
+		}
+
+		if hdr.IsSession {
+			s.mu.Lock()
+			s.width = hdr.Width
+			s.height = hdr.Height
+			s.mu.Unlock()
+
+			s.broadcastJSON(SessionInfo{
+				Type:       "session",
+				Serial:     s.serial,
+				DeviceName: deviceName,
+				Codec:      "h264",
+				Width:      hdr.Width,
+				Height:     hdr.Height,
+			})
+			s.broadcastJSON(StatusEvent{Type: "status", State: "streaming"})
+			continue
+		}
+
+		if hdr.PayloadSize == 0 || hdr.PayloadSize > 32*1024*1024 {
+			s.broadcastStatusError(fmt.Sprintf("invalid packet payload size: %d", hdr.PayloadSize))
+			return
+		}
+
+		payload := make([]byte, hdr.PayloadSize)
+		if _, err := io.ReadFull(videoConn, payload); err != nil {
+			if ctx.Err() == nil {
+				s.broadcastJSON(StatusEvent{Type: "status", State: "stopped", Message: "Video payload read ended: " + err.Error()})
+			}
+			return
+		}
+
+		wsFrame := EncodeWSVideoFrame(hdr.IsConfig, hdr.IsKeyFrame, hdr.PTS, payload)
+		if hdr.IsConfig {
+			s.mu.Lock()
+			s.configFrame = append([]byte(nil), wsFrame...)
+			s.mu.Unlock()
+		}
+
+		s.broadcastBinary(wsFrame)
+	}
+}
+
+func (s *Session) connectSockets(ctx context.Context, socketName string) (net.Conn, net.Conn, error) {
+	var videoConn net.Conn
+	var lastErr error
+
+	for attempt := 0; attempt < 50; attempt++ {
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		}
+		conn, err := s.adbMgr.DialDeviceLocalAbstract(ctx, s.serial, socketName)
+		if err == nil {
+			// scrcpy-server writes 1 dummy byte on the first accepted socket
+			_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+			dummy := make([]byte, 1)
+			if _, rerr := io.ReadFull(conn, dummy); rerr == nil {
+				_ = conn.SetReadDeadline(time.Time{})
+				videoConn = conn
+				break
+			} else {
+				_ = conn.Close()
+				lastErr = rerr
+			}
+		} else {
+			lastErr = err
+		}
+
+		select {
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	if videoConn == nil {
+		return nil, nil, fmt.Errorf("timeout waiting for scrcpy video socket (%v)", lastErr)
+	}
+
+	controlConn, err := s.adbMgr.DialDeviceLocalAbstract(ctx, s.serial, socketName)
+	if err != nil {
+		_ = videoConn.Close()
+		return nil, nil, fmt.Errorf("dial control socket: %w", err)
+	}
+	if tc, ok := controlConn.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+	}
+	return videoConn, controlConn, nil
+}
+
+// HandleClientMessage translates browser JSON commands into scrcpy control packets or stream restarts.
+func (s *Session) HandleClientMessage(raw []byte) error {
+	var msg ClientMessage
+	if err := json.Unmarshal(raw, &msg); err != nil {
+		return fmt.Errorf("invalid control JSON: %w", err)
+	}
+
+	switch msg.Type {
+	case "touch":
+		return s.handleTouch(msg)
+	case "scroll":
+		return s.handleScroll(msg)
+	case "key":
+		action := KeyActionDown
+		if msg.Action == "up" {
+			action = KeyActionUp
+		}
+		return s.writeControl(EncodeKeycode(action, msg.Keycode, msg.Repeat, msg.MetaState))
+	case "text":
+		if msg.Text == "" {
+			return nil
+		}
+		if isASCII(msg.Text) && len(msg.Text) <= MaxInjectTextBytes {
+			return s.writeControl(EncodeText(msg.Text))
+		}
+		seq := s.clipboardSeq.Add(1)
+		return s.writeControl(EncodeSetClipboard(seq, true, msg.Text))
+	case "clipboard":
+		seq := s.clipboardSeq.Add(1)
+		paste := true
+		if msg.Paste != nil {
+			paste = *msg.Paste
+		}
+		return s.writeControl(EncodeSetClipboard(seq, paste, msg.Text))
+	case "action":
+		return s.handleAction(msg.Name)
+	case "config":
+		s.mu.Lock()
+		if msg.MaxSize > 0 {
+			s.params.MaxSize = msg.MaxSize
+		}
+		if msg.BitRate > 0 {
+			s.params.BitRate = msg.BitRate
+		}
+		if msg.MaxFPS > 0 {
+			s.params.MaxFPS = msg.MaxFPS
+		}
+		s.mu.Unlock()
+		s.startStream()
+		return nil
+	default:
+		return fmt.Errorf("unknown client message type: %q", msg.Type)
+	}
+}
+
+func (s *Session) handleTouch(msg ClientMessage) error {
+	s.mu.RLock()
+	w, h := s.width, s.height
+	s.mu.RUnlock()
+	if w == 0 || h == 0 {
+		return nil
+	}
+
+	var action uint8
+	var pressure float32
+	switch msg.Action {
+	case "down":
+		action = MotionActionDown
+		pressure = 1.0
+	case "move":
+		action = MotionActionMove
+		pressure = 1.0
+	case "up":
+		action = MotionActionUp
+		pressure = 0.0
+	default:
+		return fmt.Errorf("invalid touch action: %q", msg.Action)
+	}
+
+	pointerID := PointerIDGenericFinger
+	if msg.PointerID != nil {
+		pointerID = uint64(*msg.PointerID)
+	}
+
+	px := clampCoord(msg.X, w)
+	py := clampCoord(msg.Y, h)
+	return s.writeControl(EncodeTouch(action, pointerID, px, py, uint16(w), uint16(h), pressure, 0, msg.Buttons))
+}
+
+func (s *Session) handleScroll(msg ClientMessage) error {
+	s.mu.RLock()
+	w, h := s.width, s.height
+	s.mu.RUnlock()
+	if w == 0 || h == 0 {
+		return nil
+	}
+	px := clampCoord(msg.X, w)
+	py := clampCoord(msg.Y, h)
+	return s.writeControl(EncodeScroll(px, py, uint16(w), uint16(h), msg.HScroll, msg.VScroll, msg.Buttons))
+}
+
+func (s *Session) handleAction(name string) error {
+	switch name {
+	case "back":
+		if err := s.writeControl(EncodeBackOrScreenOn(KeyActionDown)); err != nil {
+			return err
+		}
+		return s.writeControl(EncodeBackOrScreenOn(KeyActionUp))
+	case "home":
+		return s.tapKeycode(3) // KEYCODE_HOME
+	case "recents":
+		return s.tapKeycode(187) // KEYCODE_APP_SWITCH
+	case "power":
+		return s.tapKeycode(26) // KEYCODE_POWER
+	case "volume_up":
+		return s.tapKeycode(24) // KEYCODE_VOLUME_UP
+	case "volume_down":
+		return s.tapKeycode(25) // KEYCODE_VOLUME_DOWN
+	case "rotate":
+		return s.writeControl(EncodeSimpleControl(MsgRotateDevice))
+	case "screen_off":
+		return s.writeControl(EncodeSetDisplayPower(false))
+	case "screen_on":
+		return s.writeControl(EncodeSetDisplayPower(true))
+	case "expand_notifications":
+		return s.writeControl(EncodeSimpleControl(MsgExpandNotificationPanel))
+	case "collapse_panels":
+		return s.writeControl(EncodeSimpleControl(MsgCollapsePanels))
+	case "reset_video":
+		return s.writeControl(EncodeSimpleControl(MsgResetVideo))
+	default:
+		return fmt.Errorf("unknown action: %q", name)
+	}
+}
+
+func (s *Session) tapKeycode(keycode int32) error {
+	if err := s.writeControl(EncodeKeycode(KeyActionDown, keycode, 0, 0)); err != nil {
+		return err
+	}
+	return s.writeControl(EncodeKeycode(KeyActionUp, keycode, 0, 0))
+}
+
+func (s *Session) writeControl(payload []byte) error {
+	s.controlMu.Lock()
+	conn := s.controlConn
+	if conn == nil {
+		s.controlMu.Unlock()
+		return nil
+	}
+	_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+	_, err := conn.Write(payload)
+	s.controlMu.Unlock()
+	return err
+}
+
+func (s *Session) broadcastBinary(data []byte) {
+	s.mu.RLock()
+	for c := range s.clients {
+		select {
+		case c.Send <- OutgoingMessage{IsBinary: true, Data: data}:
+		default:
+			// Drop frame for slow viewer to prevent latency buildup.
+		}
+	}
+	s.mu.RUnlock()
+}
+
+func (s *Session) broadcastJSON(v any) {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return
+	}
+	s.mu.RLock()
+	for c := range s.clients {
+		select {
+		case c.Send <- OutgoingMessage{IsBinary: false, Data: data}:
+		default:
+		}
+	}
+	s.mu.RUnlock()
+}
+
+func (s *Session) sendJSON(c *Client, v any) {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return
+	}
+	select {
+	case c.Send <- OutgoingMessage{IsBinary: false, Data: data}:
+	default:
+	}
+}
+
+func (s *Session) broadcastStatusError(msg string) {
+	log.Printf("[scrcpy:%s] error: %s", s.serial, msg)
+	s.broadcastJSON(StatusEvent{Type: "status", State: "error", Message: msg})
+}
+
+func clampCoord(norm float64, maxDim uint32) int32 {
+	if math.IsNaN(norm) || norm < 0 {
+		norm = 0
+	} else if norm > 1 {
+		norm = 1
+	}
+	px := int32(math.Round(norm * float64(maxDim)))
+	if px >= int32(maxDim) {
+		px = int32(maxDim) - 1
+	}
+	if px < 0 {
+		px = 0
+	}
+	return px
+}
+
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 || s[i] < 0x20 {
+			return false
+		}
+	}
+	return true
+}
+
+func randomSCID() string {
+	b := make([]byte, 4)
+	if _, err := rand.Read(b); err != nil {
+		return "12345678"
+	}
+	// scrcpy expects positive 31-bit hex scid in some builds; mask top bit to be safe.
+	b[0] &= 0x7f
+	return hex.EncodeToString(b)
+}
+
+func logScrcpyOutput(serial string, r io.ReadCloser) {
+	defer r.Close()
+	scanner := bufio.NewScanner(r)
+	for scanner.Scan() {
+		log.Printf("[scrcpy-server:%s] %s", serial, scanner.Text())
+	}
+}

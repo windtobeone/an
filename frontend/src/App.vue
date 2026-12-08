@@ -1,0 +1,455 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import DeviceToolbar from './components/DeviceToolbar.vue'
+import StreamStage from './components/StreamStage.vue'
+import type { DecoderKind } from './decoders/types'
+import {
+  WS_FLAG_CONFIG,
+  WS_FLAG_KEYFRAME,
+  type AdbDevice,
+  type HealthResponse,
+  type ServerTextEvent,
+  type WSClientMessage
+} from './types/protocol'
+
+const devices = ref<AdbDevice[]>([])
+const selectedSerial = ref('')
+const wirelessAddr = ref('')
+const health = ref<HealthResponse | null>(null)
+const notice = ref('')
+const errorMsg = ref('')
+
+const maxSize = ref(1080)
+const bitRate = ref(4000000)
+const maxFps = ref(60)
+const preferredDecoder = ref<'auto' | DecoderKind>('auto')
+const activeDecoder = ref<DecoderKind>('webcodecs')
+
+const streamState = ref<'idle' | 'connecting' | 'streaming' | 'stopped' | 'error'>('idle')
+const statusMessage = ref('请选择设备并开始投屏')
+const deviceName = ref('')
+const width = ref(0)
+const height = ref(0)
+const fps = ref(0)
+
+const stageRef = ref<InstanceType<typeof StreamStage> | null>(null)
+let ws: WebSocket | null = null
+
+const isStreaming = computed(() => streamState.value === 'streaming' || streamState.value === 'connecting')
+const selectedDevice = computed(() => devices.value.find((d) => d.serial === selectedSerial.value) ?? null)
+
+async function fetchHealth() {
+  try {
+    const res = await fetch('/api/health')
+    if (res.ok) {
+      health.value = (await res.json()) as HealthResponse
+    }
+  } catch {
+    // ignore transient health error
+  }
+}
+
+async function refreshDevices() {
+  errorMsg.value = ''
+  try {
+    const res = await fetch('/api/devices')
+    const data = (await res.json()) as { devices?: AdbDevice[]; error?: string }
+    if (!res.ok) {
+      throw new Error(data.error || '获取设备列表失败')
+    }
+    devices.value = data.devices ?? []
+    if (devices.value.length > 0 && !devices.value.some((d) => d.serial === selectedSerial.value)) {
+      const ready = devices.value.find((d) => d.state === 'device')
+      selectedSerial.value = (ready ?? devices.value[0]).serial
+    }
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : String(err)
+  }
+}
+
+async function connectWireless() {
+  const addr = wirelessAddr.value.trim()
+  if (!addr) return
+  errorMsg.value = ''
+  notice.value = ''
+  try {
+    const res = await fetch('/api/devices/connect', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ address: addr })
+    })
+    const data = (await res.json()) as { message?: string; error?: string }
+    if (!res.ok) {
+      throw new Error(data.error || '无线连接失败')
+    }
+    notice.value = data.message || `已连接 ${addr}`
+    await refreshDevices()
+    selectedSerial.value = addr
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : String(err)
+  }
+}
+
+async function enableTCPIP() {
+  if (!selectedSerial.value) return
+  errorMsg.value = ''
+  notice.value = ''
+  try {
+    const res = await fetch(`/api/devices/${encodeURIComponent(selectedSerial.value)}/tcpip`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ port: 5555 })
+    })
+    const data = (await res.json()) as { ip?: string; port?: number; error?: string }
+    if (!res.ok) {
+      throw new Error(data.error || '开启 TCP/IP 调试失败')
+    }
+    if (data.ip) {
+      wirelessAddr.value = `${data.ip}:${data.port ?? 5555}`
+      notice.value = `已开启 TCP/IP 5555，设备 Wi-Fi IP: ${wirelessAddr.value}`
+    } else {
+      notice.value = '已开启 TCP/IP 5555，请输入手机局域网 IP 进行连接'
+    }
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : String(err)
+  }
+}
+
+function startStream() {
+  if (!selectedSerial.value) return
+  stopStream()
+
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+  const params = new URLSearchParams({
+    maxSize: String(maxSize.value),
+    bitRate: String(bitRate.value),
+    maxFps: String(maxFps.value)
+  })
+  const url = `${proto}//${window.location.host}/ws/stream/${encodeURIComponent(selectedSerial.value)}?${params}`
+
+  streamState.value = 'connecting'
+  statusMessage.value = '正在建立 WebSocket 与 scrcpy 通道...'
+  errorMsg.value = ''
+
+  ws = new WebSocket(url)
+  ws.binaryType = 'arraybuffer'
+
+  ws.onmessage = (ev) => {
+    if (typeof ev.data === 'string') {
+      const msg = JSON.parse(ev.data) as ServerTextEvent
+      if (msg.type === 'session') {
+        deviceName.value = msg.deviceName
+        width.value = msg.width
+        height.value = msg.height
+      } else if (msg.type === 'status') {
+        streamState.value = msg.state
+        if (msg.message) statusMessage.value = msg.message
+      }
+      return
+    }
+
+    if (ev.data instanceof ArrayBuffer && ev.data.byteLength > 9) {
+      const view = new DataView(ev.data)
+      const flags = view.getUint8(0)
+      const isConfig = (flags & WS_FLAG_CONFIG) !== 0
+      const isKeyFrame = (flags & WS_FLAG_KEYFRAME) !== 0
+      const ptsUs = Number(view.getBigUint64(1, false))
+      const payload = new Uint8Array(ev.data, 9)
+      stageRef.value?.feedVideoPacket(isConfig, isKeyFrame, ptsUs, payload)
+    }
+  }
+
+  ws.onerror = () => {
+    streamState.value = 'error'
+    statusMessage.value = 'WebSocket 连接异常'
+  }
+
+  ws.onclose = () => {
+    if (streamState.value !== 'error') {
+      streamState.value = 'stopped'
+      statusMessage.value = '投屏连接已断开'
+    }
+    ws = null
+  }
+}
+
+function stopStream() {
+  if (ws) {
+    ws.close()
+    ws = null
+  }
+  streamState.value = 'idle'
+  statusMessage.value = '已停止投屏'
+  fps.value = 0
+}
+
+function sendControl(msg: WSClientMessage) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return
+  ws.send(JSON.stringify(msg))
+}
+
+function applyStreamConfig() {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    sendControl({
+      type: 'config',
+      maxSize: maxSize.value,
+      bitRate: bitRate.value,
+      maxFps: maxFps.value
+    })
+  }
+}
+
+onMounted(async () => {
+  await Promise.all([fetchHealth(), refreshDevices()])
+})
+
+onBeforeUnmount(() => {
+  stopStream()
+})
+</script>
+
+<template>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <h1>Android Web Debugger</h1>
+        <span v-if="health" class="badge">scrcpy {{ health.scrcpyVersion }}</span>
+        <span class="badge" :class="activeDecoder">{{ activeDecoder.toUpperCase() }}</span>
+        <span v-if="width > 0" class="badge">{{ width }}×{{ height }} · {{ fps }} FPS</span>
+      </div>
+
+      <div class="controls-row">
+        <select v-model="selectedSerial" class="select-input">
+          <option value="" disabled>选择 Android 设备</option>
+          <option v-for="d in devices" :key="d.serial" :value="d.serial">
+            {{ d.model || d.serial }} ({{ d.serial }}) [{{ d.state }}]
+          </option>
+        </select>
+        <button @click="refreshDevices">刷新</button>
+
+        <button
+          v-if="selectedDevice && selectedDevice.transport === 'usb' && selectedDevice.state === 'device'"
+          @click="enableTCPIP"
+          title="将 USB 设备切换为无线 5555 调试"
+        >
+          开启无线5555
+        </button>
+
+        <div class="inline-group">
+          <input
+            v-model="wirelessAddr"
+            class="text-input"
+            placeholder="无线ADB IP:5555"
+            @keydown.enter="connectWireless"
+          />
+          <button @click="connectWireless">连接</button>
+        </div>
+
+        <select v-model.number="maxSize" class="select-sm" @change="applyStreamConfig" title="长边分辨率上限">
+          <option :value="720">720p</option>
+          <option :value="1080">1080p</option>
+          <option :value="1440">1440p</option>
+        </select>
+        <select v-model.number="bitRate" class="select-sm" @change="applyStreamConfig" title="视频码率">
+          <option :value="2000000">2 Mbps</option>
+          <option :value="4000000">4 Mbps</option>
+          <option :value="8000000">8 Mbps</option>
+        </select>
+        <select v-model.number="maxFps" class="select-sm" @change="applyStreamConfig" title="最大帧率">
+          <option :value="30">30 FPS</option>
+          <option :value="60">60 FPS</option>
+        </select>
+        <select v-model="preferredDecoder" class="select-sm" title="视频解码器">
+          <option value="auto">自动解码</option>
+          <option value="webcodecs">WebCodecs</option>
+          <option value="mse">MSE (HTTP)</option>
+        </select>
+
+        <button
+          v-if="!isStreaming"
+          class="btn-start"
+          :disabled="!selectedSerial"
+          @click="startStream"
+        >
+          开始投屏
+        </button>
+        <button v-else class="btn-stop" @click="stopStream">停止投屏</button>
+      </div>
+    </header>
+
+    <div v-if="errorMsg || notice" class="banner" :class="{ err: !!errorMsg }">
+      <span>{{ errorMsg || notice }}</span>
+      <button class="banner-close" @click="errorMsg = ''; notice = ''">×</button>
+    </div>
+
+    <main class="workspace">
+      <StreamStage
+        ref="stageRef"
+        :width="width"
+        :height="height"
+        :preferred-decoder="preferredDecoder"
+        :stream-state="streamState"
+        :status-message="statusMessage"
+        @control="sendControl"
+        @decoder-change="activeDecoder = $event"
+        @fps-update="fps = $event"
+      />
+      <DeviceToolbar
+        :serial="selectedSerial"
+        :connected="streamState === 'streaming'"
+        @control="sendControl"
+      />
+    </main>
+  </div>
+</template>
+
+<style scoped>
+.app-shell {
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  background: #0b1120;
+  color: #e2e8f0;
+}
+
+.topbar {
+  background: #111827;
+  border-bottom: 1px solid #1f2937;
+  padding: 10px 16px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.brand-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #22c55e;
+  box-shadow: 0 0 8px #22c55e;
+}
+
+.brand h1 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.badge {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #1e293b;
+  border: 1px solid #334155;
+  color: #94a3b8;
+}
+
+.badge.webcodecs {
+  color: #4ade80;
+  border-color: #166534;
+}
+
+.badge.mse {
+  color: #fbbf24;
+  border-color: #92400e;
+}
+
+.controls-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.inline-group {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.select-input,
+.select-sm,
+.text-input,
+button {
+  background: #1e293b;
+  color: #e2e8f0;
+  border: 1px solid #334155;
+  border-radius: 7px;
+  padding: 6px 10px;
+  font-size: 12px;
+}
+
+.text-input {
+  width: 138px;
+}
+
+button {
+  cursor: pointer;
+}
+
+button:hover:not(:disabled) {
+  background: #273549;
+}
+
+button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.btn-start {
+  background: #16a34a;
+  border-color: #22c55e;
+  color: #fff;
+  font-weight: 600;
+}
+
+.btn-start:hover:not(:disabled) {
+  background: #15803d;
+}
+
+.btn-stop {
+  background: #dc2626;
+  border-color: #ef4444;
+  color: #fff;
+  font-weight: 600;
+}
+
+.banner {
+  background: #172554;
+  color: #bfdbfe;
+  padding: 6px 16px;
+  font-size: 12px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.banner.err {
+  background: #450a0a;
+  color: #fecaca;
+}
+
+.banner-close {
+  background: transparent;
+  border: none;
+  color: inherit;
+  font-size: 16px;
+  padding: 0 4px;
+}
+
+.workspace {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+</style>
+

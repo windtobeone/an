@@ -1,0 +1,41 @@
+# Android Web Debugger
+
+轻量级容器化 Android 远程投屏与键鼠调试工作台（Go + Vue 3 + scrcpy v5.0.1 + Caddy），专为无图形界面的 Linux 主机与 VMware 虚拟机开发调试设计。
+
+详细架构与 API 契约请参阅：[docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)。
+
+## 快速开始（Docker Compose）
+
+### 1. 手机端准备（以小米 MIUI / HyperOS 为例）
+1. 进入 `设置 -> 我的设备 -> 全部参数与信息`，连续点击 `MIUI/OS 版本` 开启开发者模式。
+2. 进入 `设置 -> 更多设置 -> 开发者选项`，开启：
+   - **USB 调试**
+   - **USB 调试（安全设置）**（关键：未开启时仅可看画面，无法鼠标点击）
+   - 建议开启：**不锁定屏幕（充电时保持唤醒）**
+
+### 2. 三种 ADB 连接方式（适配 VMware 开发）
+
+#### 方式 A：无线 ADB（VMware 桥接网络最推荐）
+1. 手机通过 USB 临时连接一次，执行 `adb tcpip 5555`（或使用 Android 11+ 无线调试）。
+2. 在 `.env` 或 `docker-compose.yml` 中配置 `ADB_CONNECT_ADDR=<手机局域网IP>:5555`。
+
+#### 方式 B：复用宿主机 ADB Server（适合 VMware USB 透传）
+在宿主机 / 虚拟机 OS 层启动监听：
+```bash
+adb -a -P 5037 nodaemon server
+```
+并在 `docker-compose.yml` 中设置 `ADB_SERVER_SOCKET=tcp:host.docker.internal:5037`。
+
+#### 方式 C：容器直通 USB（单机黑盒部署）
+取消 `docker-compose.yml` 中 `privileged: true` 与 `/dev/bus/usb:/dev/bus/usb` 的注释即可。
+
+### 3. 启动服务
+
+```bash
+cd deploy
+docker compose up -d --build
+```
+
+- **HTTPS 入口（推荐，激活 WebCodecs 极速硬解）**：`https://<主机IP>:18443`（首次访问自签证书点击“高级 -> 继续前往”即可；可通过 `HTTPS_PORT` 环境变量覆盖）
+- **HTTP 入口（自动降级 MSE 解码）**：`http://<主机IP>:18080`（可通过 `HTTP_PORT` 环境变量覆盖）
+

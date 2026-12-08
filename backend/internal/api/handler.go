@@ -1,0 +1,337 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/local/android-web-debugger/internal/adb"
+	"github.com/local/android-web-debugger/internal/config"
+	"github.com/local/android-web-debugger/internal/scrcpy"
+)
+
+// ADBClient defines ADB operations required by the HTTP/WebSocket handlers.
+type ADBClient interface {
+	Version(ctx context.Context) (string, error)
+	SocketAddress() string
+	ListDevices(ctx context.Context) ([]adb.Device, error)
+	Connect(ctx context.Context, address string) (string, error)
+	Disconnect(ctx context.Context, address string) (string, error)
+	EnableTCPIP(ctx context.Context, serial string, port int) (string, error)
+	Screencap(ctx context.Context, serial string) ([]byte, error)
+}
+
+// Handler serves REST APIs, WebSocket stream connections, and static SPA assets.
+type Handler struct {
+	cfg      config.Config
+	adbMgr   ADBClient
+	sessions *scrcpy.SessionManager
+	upgrader websocket.Upgrader
+}
+
+// NewHandler creates an HTTP handler wired to ADB and scrcpy session managers.
+func NewHandler(cfg config.Config, adbMgr ADBClient, sessions *scrcpy.SessionManager) *Handler {
+	return &Handler{
+		cfg:      cfg,
+		adbMgr:   adbMgr,
+		sessions: sessions,
+		upgrader: websocket.Upgrader{
+			ReadBufferSize:  4096,
+			WriteBufferSize: 65536,
+			CheckOrigin: func(r *http.Request) bool {
+				return true
+			},
+		},
+	}
+}
+
+// Routes builds the HTTP router for API, WebSocket, and SPA static serving.
+func (h *Handler) Routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/health", h.handleHealth)
+	mux.HandleFunc("GET /api/devices", h.handleListDevices)
+	mux.HandleFunc("POST /api/devices/connect", h.handleConnectDevice)
+	mux.HandleFunc("POST /api/devices/disconnect", h.handleDisconnectDevice)
+	mux.HandleFunc("POST /api/devices/{serial}/tcpip", h.handleEnableTCPIP)
+	mux.HandleFunc("GET /api/devices/{serial}/screenshot", h.handleScreenshot)
+	mux.HandleFunc("GET /ws/stream/{serial}", h.handleStreamWS)
+	mux.HandleFunc("/", h.handleStatic)
+	return mux
+}
+
+func (h *Handler) handleHealth(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+
+	ver, err := h.adbMgr.Version(ctx)
+	if err != nil {
+		ver = "unavailable: " + err.Error()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":        "ok",
+		"adbVersion":    ver,
+		"adbSocket":     h.adbMgr.SocketAddress(),
+		"scrcpyVersion": "5.0.1",
+	})
+}
+
+func (h *Handler) handleListDevices(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+
+	devices, err := h.adbMgr.ListDevices(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"devices": devices})
+}
+
+func (h *Handler) handleConnectDevice(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Address string `json:"address"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	addr := strings.TrimSpace(body.Address)
+	if addr == "" {
+		writeError(w, http.StatusBadRequest, "address is required")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	msg, err := h.adbMgr.Connect(ctx, addr)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"message": msg,
+	})
+}
+
+func (h *Handler) handleDisconnectDevice(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Address string `json:"address"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	addr := strings.TrimSpace(body.Address)
+	if addr == "" {
+		writeError(w, http.StatusBadRequest, "address is required")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+
+	msg, err := h.adbMgr.Disconnect(ctx, addr)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"message": msg,
+	})
+}
+
+func (h *Handler) handleEnableTCPIP(w http.ResponseWriter, r *http.Request) {
+	serial := r.PathValue("serial")
+	if serial == "" {
+		writeError(w, http.StatusBadRequest, "serial is required")
+		return
+	}
+	var body struct {
+		Port int `json:"port"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	if body.Port <= 0 {
+		body.Port = 5555
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	ip, err := h.adbMgr.EnableTCPIP(ctx, serial, body.Port)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":   true,
+		"ip":   ip,
+		"port": body.Port,
+	})
+}
+
+func (h *Handler) handleScreenshot(w http.ResponseWriter, r *http.Request) {
+	serial := r.PathValue("serial")
+	if serial == "" {
+		writeError(w, http.StatusBadRequest, "serial is required")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	pngBytes, err := h.adbMgr.Screencap(ctx, serial)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "image/png")
+	w.Header().Set("Content-Disposition", `attachment; filename="screenshot-`+sanitizedFilename(serial)+`.png"`)
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(pngBytes)
+}
+
+func (h *Handler) handleStreamWS(w http.ResponseWriter, r *http.Request) {
+	serial := r.PathValue("serial")
+	if serial == "" {
+		writeError(w, http.StatusBadRequest, "serial is required")
+		return
+	}
+
+	opts := scrcpy.StreamParams{
+		MaxSize: parsePositiveQueryInt(r, "maxSize", h.cfg.DefaultMaxSize),
+		BitRate: parsePositiveQueryInt(r, "bitRate", h.cfg.DefaultBitRate),
+		MaxFPS:  parsePositiveQueryInt(r, "maxFps", h.cfg.DefaultMaxFPS),
+	}
+
+	conn, err := h.upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		log.Printf("[ws] upgrade failed for %s: %v", serial, err)
+		return
+	}
+
+	sess, client := h.sessions.Subscribe(serial, opts)
+	defer func() {
+		h.sessions.Unsubscribe(serial, client)
+		_ = conn.Close()
+	}()
+
+	writeDone := make(chan struct{})
+	go func() {
+		defer close(writeDone)
+		ticker := time.NewTicker(25 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case msg, ok := <-client.Send:
+				if !ok {
+					return
+				}
+				_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				msgType := websocket.TextMessage
+				if msg.IsBinary {
+					msgType = websocket.BinaryMessage
+				}
+				if err := conn.WriteMessage(msgType, msg.Data); err != nil {
+					return
+				}
+			case <-ticker.C:
+				_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				if err := conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+					return
+				}
+			}
+		}
+	}()
+
+	conn.SetReadLimit(512 * 1024)
+	_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+	conn.SetPongHandler(func(string) error {
+		return conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+	})
+
+	for {
+		msgType, raw, err := conn.ReadMessage()
+		if err != nil {
+			break
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+		if msgType != websocket.TextMessage {
+			continue
+		}
+		if err := sess.HandleClientMessage(raw); err != nil {
+			log.Printf("[ws:%s] control error: %v", serial, err)
+		}
+	}
+
+	<-writeDone
+}
+
+func (h *Handler) handleStatic(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/ws/") {
+		writeError(w, http.StatusNotFound, "endpoint not found")
+		return
+	}
+
+	staticDir := h.cfg.StaticDir
+	if staticDir == "" {
+		writeError(w, http.StatusNotFound, "static assets not configured")
+		return
+	}
+
+	cleanPath := filepath.Clean(strings.TrimPrefix(r.URL.Path, "/"))
+	if cleanPath == "." || cleanPath == "" {
+		cleanPath = "index.html"
+	}
+
+	target := filepath.Join(staticDir, cleanPath)
+	if info, err := os.Stat(target); err == nil && !info.IsDir() {
+		http.ServeFile(w, r, target)
+		return
+	}
+
+	// SPA fallback to index.html
+	indexFile := filepath.Join(staticDir, "index.html")
+	if _, err := os.Stat(indexFile); errors.Is(err, os.ErrNotExist) {
+		writeError(w, http.StatusNotFound, "frontend build not found")
+		return
+	}
+	http.ServeFile(w, r, indexFile)
+}
+
+func parsePositiveQueryInt(r *http.Request, key string, fallback int) int {
+	val := r.URL.Query().Get(key)
+	if val == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(val)
+	if err != nil || n <= 0 {
+		return fallback
+	}
+	return n
+}
+
+func sanitizedFilename(s string) string {
+	return strings.NewReplacer(":", "_", "/", "_", "\\", "_", " ", "_").Replace(s)
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, code int, msg string) {
+	writeJSON(w, code, map[string]string{"error": msg})
+}
+

@@ -1,0 +1,69 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/local/android-web-debugger/internal/adb"
+	"github.com/local/android-web-debugger/internal/api"
+	"github.com/local/android-web-debugger/internal/config"
+	"github.com/local/android-web-debugger/internal/scrcpy"
+)
+
+func main() {
+	if os.Getenv("ADB_SERVER_SOCKET") == "" {
+		_ = os.Unsetenv("ADB_SERVER_SOCKET")
+	}
+	cfg := config.Load()
+	adbMgr := adb.NewManager(cfg.ADBServerSocket)
+
+	initCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	if err := adbMgr.EnsureServer(initCtx); err != nil {
+		log.Printf("[startup] adb start-server warning: %v", err)
+	}
+	if cfg.ADBConnectAddr != "" {
+		out, err := adbMgr.Connect(initCtx, cfg.ADBConnectAddr)
+		if err != nil {
+			log.Printf("[startup] adb connect %s warning: %v", cfg.ADBConnectAddr, err)
+		} else {
+			log.Printf("[startup] adb connect %s: %s", cfg.ADBConnectAddr, out)
+		}
+	}
+	cancel()
+
+	sessions := scrcpy.NewSessionManager(adbMgr, cfg.ScrcpyServerPath, scrcpy.StreamParams{
+		MaxSize: cfg.DefaultMaxSize,
+		BitRate: cfg.DefaultBitRate,
+		MaxFPS:  cfg.DefaultMaxFPS,
+	})
+	handler := api.NewHandler(cfg, adbMgr, sessions)
+
+	srv := &http.Server{
+		Addr:              ":" + cfg.Port,
+		Handler:           handler.Routes(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	go func() {
+		log.Printf("[server] listening on :%s (adbSocket=%s, staticDir=%s)", cfg.Port, adbMgr.SocketAddress(), cfg.StaticDir)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("[server] fatal: %v", err)
+		}
+	}()
+
+	<-ctx.Done()
+	log.Println("[server] shutting down...")
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer shutdownCancel()
+	_ = srv.Shutdown(shutdownCtx)
+}
+

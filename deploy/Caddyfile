@@ -1,0 +1,19 @@
+{
+	auto_https disable_redirects
+	local_certs
+}
+
+http://:8080 {
+	reverse_proxy debugger:8080 {
+		flush_interval -1
+	}
+}
+
+https://:8443 {
+	tls internal {
+		on_demand
+	}
+	reverse_proxy debugger:8080 {
+		flush_interval -1
+	}
+}
