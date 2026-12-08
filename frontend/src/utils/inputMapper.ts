@@ -58,6 +58,10 @@ export function computeMetaState(e: KeyboardEvent): number {
   return meta
 }
 
+export function isPasteShortcut(e: KeyboardEvent): boolean {
+  return (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'v'
+}
+
 /**
  * Convert a browser keydown event to one or more WSClientMessage commands.
  * Printable ASCII characters without Ctrl/Alt/Meta use `text` injection so symbols
@@ -66,6 +70,11 @@ export function computeMetaState(e: KeyboardEvent): number {
 export function mapKeyboardEvent(e: KeyboardEvent, type: 'down' | 'up'): WSClientMessage | null {
   // Ignore pure modifier presses
   if (['Shift', 'Control', 'Alt', 'Meta', 'CapsLock'].includes(e.key)) {
+    return null
+  }
+
+  // Let browser native paste event handle Ctrl+V / Cmd+V so host clipboard syncs to device.
+  if (isPasteShortcut(e)) {
     return null
   }
 

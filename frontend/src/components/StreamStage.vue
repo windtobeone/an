@@ -4,7 +4,7 @@ import { MSEDecoderAdapter } from '../decoders/mse'
 import { canUseWebCodecs, type DecoderKind, type VideoDecoderAdapter } from '../decoders/types'
 import { WebCodecsDecoderAdapter } from '../decoders/webcodecs'
 import type { WSClientMessage } from '../types/protocol'
-import { mapKeyboardEvent, normalizePointerPosition } from '../utils/inputMapper'
+import { isPasteShortcut, mapKeyboardEvent, normalizePointerPosition } from '../utils/inputMapper'
 
 const props = defineProps<{
   width: number
@@ -21,6 +21,7 @@ const emit = defineEmits<{
 }>()
 
 const stageWrapRef = ref<HTMLElement | null>(null)
+const pasteCatcherRef = ref<HTMLTextAreaElement | null>(null)
 const mediaHostRef = ref<HTMLElement | null>(null)
 const decoderError = ref('')
 const activePointerDown = ref(false)
@@ -30,6 +31,7 @@ let adapter: VideoDecoderAdapter | null = null
 let frameCounter = 0
 let fpsTimer: number | null = null
 let lastKeyframeReqMs = 0
+let pasteFocusTimer: number | null = null
 
 function requestKeyframeThrottled() {
   const now = Date.now()
@@ -141,7 +143,30 @@ function onWheel(e: WheelEvent) {
   emit('control', { type: 'scroll', x, y, hscroll, vscroll, buttons: 0 })
 }
 
+function restoreStageFocus() {
+  if (pasteFocusTimer !== null) {
+    clearTimeout(pasteFocusTimer)
+    pasteFocusTimer = null
+  }
+  if (pasteCatcherRef.value) {
+    pasteCatcherRef.value.value = ''
+  }
+  stageWrapRef.value?.focus({ preventScroll: true })
+}
+
 function onKeyDown(e: KeyboardEvent) {
+  if (isPasteShortcut(e)) {
+    // Move focus synchronously to hidden textarea without preventDefault so native `paste`
+    // fires reliably on both HTTP and HTTPS without clipboard permission popups.
+    if (pasteCatcherRef.value) {
+      pasteCatcherRef.value.value = ''
+      pasteCatcherRef.value.focus({ preventScroll: true })
+      if (pasteFocusTimer !== null) clearTimeout(pasteFocusTimer)
+      pasteFocusTimer = window.setTimeout(restoreStageFocus, 100)
+    }
+    return
+  }
+
   const msg = mapKeyboardEvent(e, 'down')
   if (msg) {
     e.preventDefault()
@@ -150,6 +175,10 @@ function onKeyDown(e: KeyboardEvent) {
 }
 
 function onKeyUp(e: KeyboardEvent) {
+  if (isPasteShortcut(e)) {
+    restoreStageFocus()
+    return
+  }
   const msg = mapKeyboardEvent(e, 'up')
   if (msg) {
     e.preventDefault()
@@ -159,10 +188,32 @@ function onKeyUp(e: KeyboardEvent) {
 
 function onPaste(e: ClipboardEvent) {
   const text = e.clipboardData?.getData('text/plain')
+  e.preventDefault()
+  restoreStageFocus()
   if (text) {
-    e.preventDefault()
     emit('control', { type: 'clipboard', text, paste: true })
+    return
   }
+  if (window.isSecureContext && navigator.clipboard?.readText) {
+    void navigator.clipboard
+      .readText()
+      .then((clip) => {
+        if (clip) {
+          emit('control', { type: 'clipboard', text: clip, paste: true })
+        }
+      })
+      .catch(() => {
+        // ignore denied clipboard fallback
+      })
+  }
+}
+
+function onPasteCatcherInput() {
+  const val = pasteCatcherRef.value?.value
+  if (val) {
+    emit('control', { type: 'clipboard', text: val, paste: true })
+  }
+  restoreStageFocus()
 }
 
 watch(effectiveDecoderKind, () => {
@@ -190,6 +241,9 @@ onBeforeUnmount(() => {
   if (fpsTimer !== null) {
     clearInterval(fpsTimer)
   }
+  if (pasteFocusTimer !== null) {
+    clearTimeout(pasteFocusTimer)
+  }
   adapter?.destroy()
   adapter = null
 })
@@ -206,6 +260,14 @@ defineExpose({ feedVideoPacket })
     @keyup="onKeyUp"
     @paste="onPaste"
   >
+    <textarea
+      ref="pasteCatcherRef"
+      class="paste-catcher"
+      tabindex="-1"
+      aria-hidden="true"
+      @paste="onPaste"
+      @input="onPasteCatcherInput"
+    ></textarea>
     <div
       class="phone-frame"
       :style="aspectRatioStyle"
@@ -231,6 +293,7 @@ defineExpose({ feedVideoPacket })
 
 <style scoped>
 .stage-wrapper {
+  position: relative;
   flex: 1;
   min-height: 0;
   display: flex;
@@ -238,6 +301,16 @@ defineExpose({ feedVideoPacket })
   justify-content: center;
   outline: none;
   padding: 12px;
+}
+
+.paste-catcher {
+  position: fixed;
+  left: -9999px;
+  top: 0;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
 }
 
 .phone-frame {

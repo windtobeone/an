@@ -223,7 +223,7 @@
   ```json
   {"type":"text","text":"你好世界"}
   ```
-- `clipboard`：
+- `clipboard`（浏览器聚焦投屏画面按下 `Ctrl+V` / `Cmd+V` 时自动经隐藏粘贴捕获域读取本地剪贴板文本，并通过 `SET_CLIPBOARD + paste=true` 同步并粘贴至手机）：
   ```json
   {"type":"clipboard","text":"复制内容","paste":true}
   ```
