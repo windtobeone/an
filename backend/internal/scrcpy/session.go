@@ -270,6 +270,9 @@ func (s *Session) startStream() {
 	done := make(chan struct{})
 	s.streamCancel = cancel
 	s.streamDone = done
+	s.width = 0
+	s.height = 0
+	s.configFrame = nil
 	params := s.params
 	s.mu.Unlock()
 
@@ -285,7 +288,18 @@ func (s *Session) startStream() {
 }
 
 func (s *Session) runStreamLoop(ctx context.Context, done chan struct{}, params StreamParams) {
-	defer close(done)
+	defer func() {
+		s.mu.Lock()
+		if s.streamDone == done {
+			s.streamCancel = nil
+			s.streamDone = nil
+			s.width = 0
+			s.height = 0
+			s.configFrame = nil
+		}
+		s.mu.Unlock()
+		close(done)
+	}()
 
 	if err := s.adbMgr.Push(ctx, s.serial, s.jarPath, remoteScrcpyJar); err != nil {
 		s.broadcastStatusError("adb push scrcpy-server failed: " + err.Error())
@@ -327,6 +341,17 @@ func (s *Session) runStreamLoop(ctx context.Context, done chan struct{}, params 
 		}
 		s.controlMu.Unlock()
 		_ = controlConn.Close()
+	}()
+
+	stopConnCh := make(chan struct{})
+	defer close(stopConnCh)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = videoConn.Close()
+			_ = controlConn.Close()
+		case <-stopConnCh:
+		}
 	}()
 
 	s.controlMu.Lock()

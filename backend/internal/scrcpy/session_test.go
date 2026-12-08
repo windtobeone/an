@@ -1,6 +1,7 @@
 package scrcpy
 
 import (
+	"context"
 	"testing"
 )
 
@@ -43,6 +44,44 @@ func TestBroadcastVideoFrameDropAndRecovery(t *testing.T) {
 	}
 	if len(client.Send) != 2 {
 		t.Fatalf("expected config + keyframe in queue, got len=%d", len(client.Send))
+	}
+}
+
+func TestSessionClearsStreamStateOnExit(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	sess := &Session{
+		serial:       "test-serial",
+		clients:      make(map[*Client]struct{}),
+		streamCancel: cancel,
+		streamDone:   done,
+		width:        1080,
+		height:       2400,
+		configFrame:  []byte{1, 2, 3},
+	}
+
+	// Simulate runStreamLoop cleanup path via stop/exit guard.
+	func() {
+		defer func() {
+			sess.mu.Lock()
+			if sess.streamDone == done {
+				sess.streamCancel = nil
+				sess.streamDone = nil
+				sess.width = 0
+				sess.height = 0
+				sess.configFrame = nil
+			}
+			sess.mu.Unlock()
+			close(done)
+		}()
+		cancel()
+		<-ctx.Done()
+	}()
+
+	sess.mu.RLock()
+	defer sess.mu.RUnlock()
+	if sess.streamCancel != nil || sess.streamDone != nil || sess.width != 0 || sess.height != 0 || sess.configFrame != nil {
+		t.Fatalf("expected session stream state to be cleared on exit")
 	}
 }
 

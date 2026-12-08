@@ -181,6 +181,8 @@ function stopStream() {
   }
   streamState.value = 'idle'
   statusMessage.value = '已停止投屏'
+  width.value = 0
+  height.value = 0
   fps.value = 0
 }
 

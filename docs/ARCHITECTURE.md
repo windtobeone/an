@@ -259,7 +259,7 @@
 - **前端解码器自动选择与热切换**：
   1. 检测 `window.isSecureContext && typeof VideoDecoder !== 'undefined'`：优先使用 **WebCodecs (`VideoDecoder`)**，通过解析 H.264 SPS NAL 计算精确 `avc1.PPCCLL` Codec String，并自动合并 SPS/PPS + IDR 送入硬件解码渲染至 `<canvas>`。
   2. 否则（或用户手动切换）：降级至 **MSE (`jmuxer`)**，将 H.264 Annex-B 实时封装为 fMP4 送入 `<video>` 播放（非安全上下文下禁用 `WebCodecs` 选项并提示需 HTTPS）。
-  3. **运行中热切换**：`StreamStage` 缓存最新 `SPS/PPS` 配置帧；当用户在投屏过程中切换 `WebCodecs` / `MSE` 时，立即向新解码器回放缓存配置帧并下发 `reset_video` 请求新 IDR 关键帧，无需停止重连即可恢复画面。
+  3. **运行中热切换与生命周期复位**：`StreamStage` 缓存最新 `SPS/PPS` 配置帧；当用户在投屏过程中切换 `WebCodecs` / `MSE` 时，立即向新解码器回放缓存配置帧并下发 `reset_video` 请求新 IDR 关键帧；每次新会话进入 `connecting` 状态时自动重建解码器并清零状态，同时后端 `runStreamLoop` 退出时清空 `streamCancel/streamDone/width/height/configFrame` 并随 `ctx` 取消立即关闭底层 Socket，杜绝僵尸会话导致黑屏。
 
 ### 5.3 容器默认 USB 直通策略
 

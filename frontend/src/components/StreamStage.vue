@@ -230,8 +230,11 @@ function onPasteCatcherInput() {
 
 watch(
   () => props.streamState,
-  (state) => {
-    if (state === 'idle' || state === 'stopped' || state === 'error') {
+  (state, prev) => {
+    if (state === 'connecting' && prev !== 'connecting') {
+      lastConfigPayload = null
+      setupDecoder()
+    } else if (state === 'idle' || state === 'stopped' || state === 'error') {
       lastConfigPayload = null
     }
   }
