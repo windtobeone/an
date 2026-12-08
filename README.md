@@ -26,8 +26,8 @@ adb -a -P 5037 nodaemon server
 ```
 并在 `docker-compose.yml` 中设置 `ADB_SERVER_SOCKET=tcp:host.docker.internal:5037`。
 
-#### 方式 C：容器直通 USB（单机黑盒部署）
-取消 `docker-compose.yml` 中 `privileged: true` 与 `/dev/bus/usb:/dev/bus/usb` 的注释即可。
+#### 方式 C：容器直通 USB（当前默认启用）
+`deploy/docker-compose.yml` 已默认开启 `privileged: true` 并挂载 `/dev/bus/usb:/dev/bus/usb`。在 VMware 中只需通过 `虚拟机 -> 可移动设备 -> 连接小米手机` 将 USB 透传进虚拟机即可（确保虚拟机 OS 本身未运行 `adb server` 抢占 USB 接口）。
 
 ### 3. 启动服务
 

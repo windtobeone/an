@@ -254,3 +254,8 @@
 - **前端解码器自动选择**：
   1. 检测 `window.isSecureContext && typeof VideoDecoder !== 'undefined'`：优先使用 **WebCodecs (`VideoDecoder`)**，通过解析 H.264 SPS NAL 计算精确 `avc1.PPCCLL` Codec String，并自动合并 SPS/PPS + IDR 送入硬件解码渲染至 `<canvas>`。
   2. 否则（或用户手动切换）：降级至 **MSE (`jmuxer`)**，将 H.264 Annex-B 实时封装为 fMP4 送入 `<video>` 播放。
+
+### 5.3 容器默认 USB 直通策略
+
+- `deploy/docker-compose.yml` 默认启用 `privileged: true` 并通过 `volumes` 挂载 `/dev/bus/usb:/dev/bus/usb` 到 `debugger` 容器，使容器内 `adb` 无需宿主机额外配置即可直接枚举并连接 VMware 透传进来的 Android USB 设备（支持热插拔节点重枚举）。
+- 注意：宿主机/虚拟机 OS 层不得同时运行占用 USB 接口的 `adb server`（除非显式改用 `ADB_SERVER_SOCKET` 代理模式）。

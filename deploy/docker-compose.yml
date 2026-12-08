@@ -8,18 +8,16 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     environment:
-      PORT: "8080"
-      ADB_SERVER_SOCKET: "${ADB_SERVER_SOCKET:-}"
-      ADB_CONNECT_ADDR: "${ADB_CONNECT_ADDR:-}"
-      DEFAULT_MAX_SIZE: "${DEFAULT_MAX_SIZE:-1080}"
-      DEFAULT_BIT_RATE: "${DEFAULT_BIT_RATE:-4000000}"
-      DEFAULT_MAX_FPS: "${DEFAULT_MAX_FPS:-60}"
+      - PORT=8080
+      - ADB_SERVER_SOCKET
+      - ADB_CONNECT_ADDR
+      - DEFAULT_MAX_SIZE=${DEFAULT_MAX_SIZE:-1080}
+      - DEFAULT_BIT_RATE=${DEFAULT_BIT_RATE:-4000000}
+      - DEFAULT_MAX_FPS=${DEFAULT_MAX_FPS:-60}
+    privileged: true
     volumes:
       - adb_keys:/root/.android
-    # 若采用容器直通 USB 模式（Mode C），取消下方两行注释：
-    # privileged: true
-    # devices:
-    #   - "/dev/bus/usb:/dev/bus/usb"
+      - /dev/bus/usb:/dev/bus/usb
 
   caddy:
     image: caddy:2-alpine
