@@ -160,8 +160,8 @@ func TestInstallAPKAndPushFileEndpoints(t *testing.T) {
 	req.Header.Set("Content-Type", ctype)
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || fake.lastInstall == "" {
-		t.Fatalf("install failed: code=%d body=%s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusOK || !strings.HasSuffix(fake.lastInstall, ".apk") {
+		t.Fatalf("install failed: code=%d path=%q body=%s", rec.Code, fake.lastInstall, rec.Body.String())
 	}
 
 	// Non-APK rejected on /install

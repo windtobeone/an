@@ -302,7 +302,11 @@ func saveUploadedTempFile(w http.ResponseWriter, r *http.Request) (string, strin
 		if filename == "." || filename == "" || filename == "/" {
 			filename = "upload.bin"
 		}
-		tmpFile, err := os.CreateTemp("", "awd-upload-*")
+		ext := strings.ToLower(filepath.Ext(filename))
+		if len(ext) > 16 || strings.ContainsAny(ext, `/\ `) {
+			ext = ""
+		}
+		tmpFile, err := os.CreateTemp("", "awd-upload-*"+ext)
 		if err != nil {
 			_ = part.Close()
 			return "", "", err
