@@ -93,3 +93,30 @@ func TestEncodeWSVideoFrame(t *testing.T) {
 	}
 }
 
+func TestReadDeviceMessage(t *testing.T) {
+	var buf bytes.Buffer
+	// 1) Clipboard message: type=0 + uint32 len + "验证码1234"
+	text := "验证码1234"
+	buf.WriteByte(DeviceMsgClipboard)
+	lenBuf := make([]byte, 4)
+	binary.BigEndian.PutUint32(lenBuf, uint32(len(text)))
+	buf.Write(lenBuf)
+	buf.WriteString(text)
+
+	// 2) Ack clipboard: type=1 + uint64 seq=42
+	buf.WriteByte(DeviceMsgAckClipboard)
+	seqBuf := make([]byte, 8)
+	binary.BigEndian.PutUint64(seqBuf, 42)
+	buf.Write(seqBuf)
+
+	msg1, err := ReadDeviceMessage(&buf)
+	if err != nil || msg1.Type != DeviceMsgClipboard || msg1.Text != text {
+		t.Fatalf("unexpected clipboard msg: %+v err=%v", msg1, err)
+	}
+
+	msg2, err := ReadDeviceMessage(&buf)
+	if err != nil || msg2.Type != DeviceMsgAckClipboard || msg2.Sequence != 42 {
+		t.Fatalf("unexpected ack msg: %+v err=%v", msg2, err)
+	}
+}
+

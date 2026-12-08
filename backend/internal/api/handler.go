@@ -1,15 +1,19 @@
 package api
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -17,6 +21,8 @@ import (
 	"github.com/local/android-web-debugger/internal/config"
 	"github.com/local/android-web-debugger/internal/scrcpy"
 )
+
+const maxUploadBytes = 512 << 20 // 512 MB
 
 // ADBClient defines ADB operations required by the HTTP/WebSocket handlers.
 type ADBClient interface {
@@ -27,6 +33,10 @@ type ADBClient interface {
 	Disconnect(ctx context.Context, address string) (string, error)
 	EnableTCPIP(ctx context.Context, serial string, port int) (string, error)
 	Screencap(ctx context.Context, serial string) ([]byte, error)
+	InstallAPK(ctx context.Context, serial, localAPKPath string) (string, error)
+	PushFile(ctx context.Context, serial, localPath, remotePath string) (string, error)
+	StartLogcat(ctx context.Context, serial string, tail int) (*exec.Cmd, io.ReadCloser, error)
+	ClearLogcat(ctx context.Context, serial string) error
 }
 
 // Handler serves REST APIs, WebSocket stream connections, and static SPA assets.
@@ -62,7 +72,10 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("POST /api/devices/disconnect", h.handleDisconnectDevice)
 	mux.HandleFunc("POST /api/devices/{serial}/tcpip", h.handleEnableTCPIP)
 	mux.HandleFunc("GET /api/devices/{serial}/screenshot", h.handleScreenshot)
+	mux.HandleFunc("POST /api/devices/{serial}/install", h.handleInstallAPK)
+	mux.HandleFunc("POST /api/devices/{serial}/push", h.handlePushFile)
 	mux.HandleFunc("GET /ws/stream/{serial}", h.handleStreamWS)
+	mux.HandleFunc("GET /ws/logcat/{serial}", h.handleLogcatWS)
 	mux.HandleFunc("/", h.handleStatic)
 	return mux
 }
@@ -199,6 +212,252 @@ func (h *Handler) handleScreenshot(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Disposition", `attachment; filename="screenshot-`+sanitizedFilename(serial)+`.png"`)
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(pngBytes)
+}
+
+func (h *Handler) handleInstallAPK(w http.ResponseWriter, r *http.Request) {
+	serial := r.PathValue("serial")
+	if serial == "" {
+		writeError(w, http.StatusBadRequest, "serial is required")
+		return
+	}
+
+	tmpPath, filename, err := saveUploadedTempFile(w, r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	defer os.Remove(tmpPath)
+
+	if !strings.HasSuffix(strings.ToLower(filename), ".apk") {
+		writeError(w, http.StatusBadRequest, "only .apk files are supported on /install")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
+	defer cancel()
+
+	out, err := h.adbMgr.InstallAPK(ctx, serial, tmpPath)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"filename": filename,
+		"output":   out,
+	})
+}
+
+func (h *Handler) handlePushFile(w http.ResponseWriter, r *http.Request) {
+	serial := r.PathValue("serial")
+	if serial == "" {
+		writeError(w, http.StatusBadRequest, "serial is required")
+		return
+	}
+
+	tmpPath, filename, err := saveUploadedTempFile(w, r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	defer os.Remove(tmpPath)
+
+	remotePath := "/sdcard/Download/" + sanitizedFilename(filename)
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
+	defer cancel()
+
+	out, err := h.adbMgr.PushFile(ctx, serial, tmpPath, remotePath)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"remotePath": remotePath,
+		"output":     out,
+	})
+}
+
+func saveUploadedTempFile(w http.ResponseWriter, r *http.Request) (string, string, error) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
+	reader, err := r.MultipartReader()
+	if err != nil {
+		return "", "", errors.New("expected multipart/form-data upload")
+	}
+
+	for {
+		part, err := reader.NextPart()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return "", "", err
+		}
+		if part.FormName() != "file" {
+			_ = part.Close()
+			continue
+		}
+
+		filename := filepath.Base(part.FileName())
+		if filename == "." || filename == "" || filename == "/" {
+			filename = "upload.bin"
+		}
+		tmpFile, err := os.CreateTemp("", "awd-upload-*")
+		if err != nil {
+			_ = part.Close()
+			return "", "", err
+		}
+		if _, err := io.Copy(tmpFile, part); err != nil {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpFile.Name())
+			_ = part.Close()
+			return "", "", err
+		}
+		_ = tmpFile.Close()
+		_ = part.Close()
+		return tmpFile.Name(), filename, nil
+	}
+
+	return "", "", errors.New("multipart field 'file' is required")
+}
+
+func (h *Handler) handleLogcatWS(w http.ResponseWriter, r *http.Request) {
+	serial := r.PathValue("serial")
+	if serial == "" {
+		writeError(w, http.StatusBadRequest, "serial is required")
+		return
+	}
+
+	tail := parsePositiveQueryInt(r, "tail", 200)
+	if tail > 2000 {
+		tail = 2000
+	}
+
+	conn, err := h.upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		log.Printf("[logcat] upgrade failed for %s: %v", serial, err)
+		return
+	}
+	defer conn.Close()
+
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+
+	var writeMu sync.Mutex
+	sendJSON := func(v any) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		return conn.WriteJSON(v)
+	}
+
+	cmd, stdout, err := h.adbMgr.StartLogcat(ctx, serial, tail)
+	if err != nil {
+		_ = sendJSON(map[string]any{"type": "status", "state": "error", "message": err.Error()})
+		return
+	}
+	defer func() {
+		cancel()
+		if cmd != nil && cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		if cmd != nil {
+			_ = cmd.Wait()
+		}
+	}()
+
+	_ = sendJSON(map[string]any{"type": "status", "state": "streaming"})
+
+	linesCh := make(chan string, 512)
+	go func() {
+		defer close(linesCh)
+		scanner := bufio.NewScanner(stdout)
+		scanner.Buffer(make([]byte, 0, 64*1024), 512*1024)
+		for scanner.Scan() {
+			select {
+			case linesCh <- scanner.Text():
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+
+	// Writer loop batches lines every 80ms or 64 lines to keep browser UI responsive.
+	writeDone := make(chan struct{})
+	go func() {
+		defer close(writeDone)
+		flushTicker := time.NewTicker(80 * time.Millisecond)
+		pingTicker := time.NewTicker(25 * time.Second)
+		defer flushTicker.Stop()
+		defer pingTicker.Stop()
+
+		batch := make([]string, 0, 64)
+		flush := func() bool {
+			if len(batch) == 0 {
+				return true
+			}
+			err := sendJSON(map[string]any{"type": "logs", "lines": batch})
+			batch = batch[:0]
+			return err == nil
+		}
+
+		for {
+			select {
+			case line, ok := <-linesCh:
+				if !ok {
+					_ = flush()
+					_ = sendJSON(map[string]any{"type": "status", "state": "stopped", "message": "logcat ended"})
+					return
+				}
+				batch = append(batch, line)
+				if len(batch) >= 64 && !flush() {
+					return
+				}
+			case <-flushTicker.C:
+				if !flush() {
+					return
+				}
+			case <-pingTicker.C:
+				writeMu.Lock()
+				_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				err := conn.WriteMessage(websocket.PingMessage, nil)
+				writeMu.Unlock()
+				if err != nil {
+					return
+				}
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+
+	conn.SetReadLimit(64 * 1024)
+	_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+	conn.SetPongHandler(func(string) error {
+		return conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+	})
+
+	for {
+		msgType, raw, err := conn.ReadMessage()
+		if err != nil {
+			break
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+		if msgType != websocket.TextMessage {
+			continue
+		}
+		var cmdMsg struct {
+			Type string `json:"type"`
+		}
+		if json.Unmarshal(raw, &cmdMsg) == nil && cmdMsg.Type == "clear" {
+			clearCtx, clearCancel := context.WithTimeout(ctx, 5*time.Second)
+			_ = h.adbMgr.ClearLogcat(clearCtx, serial)
+			clearCancel()
+		}
+	}
+
+	cancel()
+	<-writeDone
 }
 
 func (h *Handler) handleStreamWS(w http.ResponseWriter, r *http.Request) {

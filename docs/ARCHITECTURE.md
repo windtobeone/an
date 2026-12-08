@@ -86,8 +86,9 @@
 │   │   ├── utils/
 │   │   │   └── inputMapper.ts   # 浏览器键鼠事件到 Android KeyCode / Touch 映射
 │   │   └── components/
-│   │       ├── StreamStage.vue  # 投屏画布与指针/键盘捕获舞台
-│   │       └── DeviceToolbar.vue# 设备控制栏、快捷物理键、中文发送与流参数面板
+│   │       ├── StreamStage.vue  # 投屏画布、拖拽上传、粘贴捕获与键鼠舞台
+│   │       ├── DeviceToolbar.vue# 设备控制栏、快捷物理键、双向剪贴板与 APK 安装入口
+│   │       └── LogcatPanel.vue  # 实时 Logcat 日志查看、过滤与导出抽屉
 ├── deploy/
 │   ├── Caddyfile                # Caddy 内网自签 HTTPS + HTTP 反向代理配置
 │   ├── Dockerfile               # 多阶段构建（Node -> Go -> Alpine + android-tools + scrcpy-server）
@@ -107,7 +108,7 @@
     scid=<8位十六进制> log_level=info video=true audio=false control=true \
     tunnel_forward=true video_codec=h264 send_device_meta=true \
     send_frame_meta=true send_dummy_byte=true send_stream_meta=true \
-    clipboard_autosync=false stay_awake=true \
+    clipboard_autosync=true stay_awake=true \
     video_codec_options=i-frame-interval=2,max-bframes=0 \
     max_size=<MaxSize> video_bit_rate=<BitRate> max_fps=<MaxFps>
   ```
@@ -155,6 +156,16 @@
 | `11` | `ROTATE_DEVICE` (1B) | `u8 type(11)` |
 | `17` | `RESET_VIDEO` (1B) | `u8 type(17)` |
 
+### 3.3 设备上行消息协议（`controlSocket` -> Go）
+
+`scrcpy-server` 通过同一条 `controlSocket` 回传设备上行消息（大端序）：
+
+| Type ID | 消息名称 | 字节布局 |
+| :--- | :--- | :--- |
+| `0` | `DEVICE_MSG_TYPE_CLIPBOARD` | `u8 type(0)` + `u32 len` + `utf8 bytes`（手机复制内容同步至浏览器） |
+| `1` | `DEVICE_MSG_TYPE_ACK_CLIPBOARD` (9B) | `u8 type(1)` + `u64 sequence` |
+| `2` | `DEVICE_MSG_TYPE_UHID_OUTPUT` | `u8 type(2)` + `u16 id` + `u16 size` + `bytes` |
+
 ---
 
 ## 4. REST 与 WebSocket API 契约（Backend <-> Frontend）
@@ -169,6 +180,8 @@
 | `POST /api/devices/disconnect` | 断开无线 ADB 设备 | `{"address":"192.168.1.50:5555"}` | `{"ok":true,"message":"..."}` |
 | `POST /api/devices/{serial}/tcpip` | 为已连接设备开启 TCP/IP 5555 调试 | `{"port":5555}`（可选） | `{"ok":true,"ip":"192.168.1.50","port":5555}` |
 | `GET /api/devices/{serial}/screenshot` | ADB 原生截屏兜底下载 | 无 | `image/png` 二进制流 |
+| `POST /api/devices/{serial}/install` | 上传并安装 APK（`adb install -r -d`） | `multipart/form-data`（字段 `file`，最大 512MB） | `{"ok":true,"filename":"app.apk","output":"Success"}` |
+| `POST /api/devices/{serial}/push` | 推送普通文件至 `/sdcard/Download/` | `multipart/form-data`（字段 `file`，最大 512MB） | `{"ok":true,"remotePath":"/sdcard/Download/...","output":"..."}` |
 
 错误统一格式（HTTP 4xx/5xx）：
 ```json
@@ -189,6 +202,10 @@
    - `status`：
      ```json
      {"type":"status","state":"connecting|streaming|stopped|error","message":"..."}
+     ```
+   - `clipboard`（当手机端触发复制且 `clipboard_autosync=true` 时下发至前端）：
+     ```json
+     {"type":"clipboard","text":"手机复制的内容"}
      ```
 
 2. **Binary Frame（H.264 视频帧，9 字节头部 + Payload）**
@@ -236,6 +253,25 @@
   {"type":"config","maxSize":1080,"bitRate":4000000,"maxFps":60}
   ```
 
+### 4.3 WebSocket 实时 Logcat 契约：`GET /ws/logcat/{serial}`
+
+支持可选查询参数：`?tail=200`（默认拉取最近 200 行并持续追踪 `adb -s <serial> logcat -v time -T <tail>`）。
+
+- **服务端 -> 客户端（Text Frame JSON）**：
+  - 批量日志行（最多每 80ms 或 64 行聚合推送，避免高频日志阻塞 UI）：
+    ```json
+    {"type":"logs","lines":["12-08 21:28:01.123 I/Tag( 123): msg"]}
+    ```
+  - 状态事件：
+    ```json
+    {"type":"status","state":"streaming|stopped|error","message":"..."}
+    ```
+- **客户端 -> 服务端（Text Frame JSON）**：
+  - 清空设备日志缓冲区（执行 `adb -s <serial> logcat -c`）：
+    ```json
+    {"type":"clear"}
+    ```
+
 ---
 
 ## 5. 环境配置与部署契约
@@ -265,3 +301,8 @@
 
 - `deploy/docker-compose.yml` 默认启用 `privileged: true` 并通过 `volumes` 挂载 `/dev/bus/usb:/dev/bus/usb` 到 `debugger` 容器，使容器内 `adb` 无需宿主机额外配置即可直接枚举并连接 VMware 透传进来的 Android USB 设备（支持热插拔节点重枚举）。
 - 注意：宿主机/虚拟机 OS 层不得同时运行占用 USB 接口的 `adb server`（除非显式改用 `ADB_SERVER_SOCKET` 代理模式）。
+
+### 5.4 容器健康检查与日志轮转策略
+
+- **健康检查**：`debugger` 服务配置 Docker `healthcheck`（间隔 `15s`、超时 `5s`、重试 `3` 次，探测 `curl -fsS http://127.0.0.1:8080/api/health`）。
+- **日志轮转**：`debugger` 与 `caddy` 服务均配置 `json-file` 日志驱动上限 `max-size: "10m"`、`max-file: "3"`，防止长期调试导致磁盘膨胀。

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import DeviceToolbar from './components/DeviceToolbar.vue'
+import LogcatPanel from './components/LogcatPanel.vue'
 import StreamStage from './components/StreamStage.vue'
 import { canUseWebCodecs, type DecoderKind } from './decoders/types'
 import {
@@ -25,6 +26,10 @@ const maxFps = ref(60)
 const preferredDecoder = ref<'auto' | DecoderKind>('auto')
 const activeDecoder = ref<DecoderKind>('webcodecs')
 const webCodecsSupported = canUseWebCodecs()
+const deviceClipboard = ref('')
+const autoSyncClipboard = ref(window.isSecureContext)
+const uploading = ref(false)
+const showLogcat = ref(false)
 
 const streamState = ref<'idle' | 'connecting' | 'streaming' | 'stopped' | 'error'>('idle')
 const statusMessage = ref('请选择设备并开始投屏')
@@ -145,6 +150,13 @@ function startStream() {
       } else if (msg.type === 'status') {
         streamState.value = msg.state
         if (msg.message) statusMessage.value = msg.message
+      } else if (msg.type === 'clipboard') {
+        deviceClipboard.value = msg.text
+        if (autoSyncClipboard.value && window.isSecureContext && navigator.clipboard?.writeText) {
+          void navigator.clipboard.writeText(msg.text).catch(() => {
+            // Browser may deny background writeText when tab isn't focused; text remains in toolbar.
+          })
+        }
       }
       return
     }
@@ -199,6 +211,59 @@ function applyStreamConfig() {
       bitRate: bitRate.value,
       maxFps: maxFps.value
     })
+  }
+}
+
+async function copyDeviceClipboard() {
+  if (!deviceClipboard.value) return
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(deviceClipboard.value)
+      notice.value = '已复制手机剪贴板内容到电脑'
+      return
+    }
+  } catch {
+    // Fallback below for non-secure HTTP contexts
+  }
+  const ta = document.createElement('textarea')
+  ta.value = deviceClipboard.value
+  ta.style.position = 'fixed'
+  ta.style.opacity = '0'
+  document.body.appendChild(ta)
+  ta.select()
+  document.execCommand('copy')
+  ta.remove()
+  notice.value = '已复制手机剪贴板内容到电脑'
+}
+
+async function handleFileUpload(file: File) {
+  if (!selectedSerial.value) {
+    errorMsg.value = '请先选择一个在线设备'
+    return
+  }
+  uploading.value = true
+  errorMsg.value = ''
+  const isApk = file.name.toLowerCase().endsWith('.apk')
+  notice.value = isApk ? `正在安装 ${file.name}...` : `正在推送 ${file.name} 到 /sdcard/Download/...`
+  try {
+    const form = new FormData()
+    form.append('file', file)
+    const endpoint = isApk ? 'install' : 'push'
+    const res = await fetch(`/api/devices/${encodeURIComponent(selectedSerial.value)}/${endpoint}`, {
+      method: 'POST',
+      body: form
+    })
+    const data = (await res.json()) as { output?: string; remotePath?: string; error?: string }
+    if (!res.ok) {
+      throw new Error(data.error || '文件操作失败')
+    }
+    notice.value = isApk
+      ? `APK 安装完成 (${file.name}): ${data.output || 'Success'}`
+      : `文件已推送到 ${data.remotePath}`
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    uploading.value = false
   }
 }
 
@@ -272,6 +337,14 @@ onBeforeUnmount(() => {
         </select>
 
         <button
+          :disabled="!selectedSerial"
+          @click="showLogcat = !showLogcat"
+          title="展开/收起实时 Logcat 面板"
+        >
+          {{ showLogcat ? '收起 Logcat' : '实时 Logcat' }}
+        </button>
+
+        <button
           v-if="!isStreaming"
           class="btn-start"
           :disabled="!selectedSerial"
@@ -288,24 +361,34 @@ onBeforeUnmount(() => {
       <button class="banner-close" @click="errorMsg = ''; notice = ''">×</button>
     </div>
 
-    <main class="workspace">
-      <StreamStage
-        ref="stageRef"
-        :width="width"
-        :height="height"
-        :preferred-decoder="preferredDecoder"
-        :stream-state="streamState"
-        :status-message="statusMessage"
-        @control="sendControl"
-        @decoder-change="activeDecoder = $event"
-        @fps-update="fps = $event"
-      />
-      <DeviceToolbar
-        :serial="selectedSerial"
-        :connected="streamState === 'streaming'"
-        @control="sendControl"
-      />
-    </main>
+    <div class="main-column">
+      <main class="workspace">
+        <StreamStage
+          ref="stageRef"
+          :width="width"
+          :height="height"
+          :preferred-decoder="preferredDecoder"
+          :stream-state="streamState"
+          :status-message="statusMessage"
+          @control="sendControl"
+          @decoder-change="activeDecoder = $event"
+          @fps-update="fps = $event"
+          @file-drop="handleFileUpload"
+        />
+        <DeviceToolbar
+          :serial="selectedSerial"
+          :connected="streamState === 'streaming'"
+          :device-clipboard="deviceClipboard"
+          :auto-sync-clipboard="autoSyncClipboard"
+          :uploading="uploading"
+          @control="sendControl"
+          @upload-file="handleFileUpload"
+          @update:auto-sync-clipboard="autoSyncClipboard = $event"
+          @copy-device-clipboard="copyDeviceClipboard"
+        />
+      </main>
+      <LogcatPanel :serial="selectedSerial" :visible="showLogcat" @close="showLogcat = false" />
+    </div>
   </div>
 </template>
 
@@ -449,6 +532,13 @@ button:disabled {
   color: inherit;
   font-size: 16px;
   padding: 0 4px;
+}
+
+.main-column {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
 }
 
 .workspace {

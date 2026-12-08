@@ -44,6 +44,12 @@ type StatusEvent struct {
 	Message string `json:"message,omitempty"`
 }
 
+// ClipboardEvent is sent to WebSocket clients when device clipboard changes.
+type ClipboardEvent struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
 // ClientMessage represents an incoming JSON control message from the browser.
 type ClientMessage struct {
 	Type      string   `json:"type"`
@@ -358,10 +364,8 @@ func (s *Session) runStreamLoop(ctx context.Context, done chan struct{}, params 
 	s.controlConn = controlConn
 	s.controlMu.Unlock()
 
-	// Drain device messages from controlConn (e.g. clipboard events) so socket buffer never fills.
-	go func() {
-		_, _ = io.Copy(io.Discard, controlConn)
-	}()
+	// Read upstream device messages from controlConn (clipboard updates, acks).
+	go s.readDeviceMessages(ctx, controlConn)
 
 	deviceName, codecID, err := ReadDeviceMeta(videoConn)
 	if err != nil {
@@ -438,6 +442,25 @@ func (s *Session) runStreamLoop(ctx context.Context, done chan struct{}, params 
 		}
 
 		s.broadcastVideoFrame(hdr.IsConfig, hdr.IsKeyFrame, wsFrame)
+	}
+}
+
+func (s *Session) readDeviceMessages(ctx context.Context, conn net.Conn) {
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		msg, err := ReadDeviceMessage(conn)
+		if err != nil {
+			return
+		}
+		if msg.Type == DeviceMsgClipboard && msg.Text != "" {
+			log.Printf("[scrcpy:%s] device clipboard updated (len=%d)", s.serial, len(msg.Text))
+			s.broadcastJSON(ClipboardEvent{
+				Type: "clipboard",
+				Text: msg.Text,
+			})
+		}
 	}
 }
 

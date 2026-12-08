@@ -18,6 +18,7 @@ const emit = defineEmits<{
   (e: 'control', msg: WSClientMessage): void
   (e: 'decoder-change', kind: DecoderKind): void
   (e: 'fps-update', fps: number): void
+  (e: 'file-drop', file: File): void
 }>()
 
 const stageWrapRef = ref<HTMLElement | null>(null)
@@ -26,6 +27,8 @@ const mediaHostRef = ref<HTMLElement | null>(null)
 const decoderError = ref('')
 const activePointerDown = ref(false)
 const activeTouchId = ref<number | null>(null)
+const isDraggingFile = ref(false)
+let dragDepth = 0
 
 let adapter: VideoDecoderAdapter | null = null
 let frameCounter = 0
@@ -228,6 +231,35 @@ function onPasteCatcherInput() {
   restoreStageFocus()
 }
 
+function onDragEnter(e: DragEvent) {
+  if (!e.dataTransfer?.types.includes('Files')) return
+  e.preventDefault()
+  dragDepth++
+  isDraggingFile.value = true
+}
+
+function onDragOver(e: DragEvent) {
+  if (!e.dataTransfer?.types.includes('Files')) return
+  e.preventDefault()
+}
+
+function onDragLeave() {
+  if (dragDepth > 0) dragDepth--
+  if (dragDepth === 0) {
+    isDraggingFile.value = false
+  }
+}
+
+function onDrop(e: DragEvent) {
+  e.preventDefault()
+  dragDepth = 0
+  isDraggingFile.value = false
+  const file = e.dataTransfer?.files?.[0]
+  if (file) {
+    emit('file-drop', file)
+  }
+}
+
 watch(
   () => props.streamState,
   (state, prev) => {
@@ -283,6 +315,10 @@ defineExpose({ feedVideoPacket })
     @keydown="onKeyDown"
     @keyup="onKeyUp"
     @paste="onPaste"
+    @dragenter="onDragEnter"
+    @dragover="onDragOver"
+    @dragleave="onDragLeave"
+    @drop="onDrop"
   >
     <textarea
       ref="pasteCatcherRef"
@@ -311,6 +347,10 @@ defineExpose({ feedVideoPacket })
         </div>
         <p v-if="decoderError" class="overlay-error">解码器提示: {{ decoderError }}</p>
       </div>
+    </div>
+
+    <div v-if="isDraggingFile" class="drop-overlay">
+      <div class="drop-card">释放文件：`.apk` 自动安装，其他文件推送至 `/sdcard/Download/`</div>
     </div>
   </div>
 </template>
@@ -343,7 +383,7 @@ defineExpose({ feedVideoPacket })
 .phone-frame {
   position: relative;
   height: 100%;
-  max-height: calc(100vh - 110px);
+  max-height: 100%;
   max-width: 100%;
   background: #070a10;
   border-radius: 20px;
@@ -421,6 +461,28 @@ defineExpose({ feedVideoPacket })
 @keyframes pulse {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.35; }
+}
+
+.drop-overlay {
+  position: absolute;
+  inset: 12px;
+  border-radius: 16px;
+  border: 2px dashed #38bdf8;
+  background: rgba(15, 23, 42, 0.84);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  z-index: 20;
+}
+
+.drop-card {
+  padding: 14px 20px;
+  border-radius: 10px;
+  background: #1e293b;
+  color: #e0f2fe;
+  font-size: 13px;
+  font-weight: 500;
 }
 </style>
 

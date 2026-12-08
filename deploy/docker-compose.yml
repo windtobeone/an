@@ -18,13 +18,25 @@ services:
     volumes:
       - adb_keys:/root/.android
       - /dev/bus/usb:/dev/bus/usb
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/api/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
 
   caddy:
     image: caddy:2-alpine
     container_name: android-web-caddy
     restart: unless-stopped
     depends_on:
-      - debugger
+      debugger:
+        condition: service_healthy
     ports:
       - "${HTTP_PORT:-18080}:8080"
       - "${HTTPS_PORT:-18443}:8443"
@@ -32,6 +44,11 @@ services:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
       - caddy_config:/config
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
 
 volumes:
   adb_keys:

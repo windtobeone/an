@@ -4,10 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/local/android-web-debugger/internal/adb"
@@ -16,7 +20,9 @@ import (
 )
 
 type fakeADB struct {
-	devices []adb.Device
+	devices        []adb.Device
+	lastInstall    string
+	lastPushRemote string
 }
 
 func (f *fakeADB) Version(context.Context) (string, error) {
@@ -45,6 +51,24 @@ func (f *fakeADB) EnableTCPIP(_ context.Context, _ string, _ int) (string, error
 
 func (f *fakeADB) Screencap(context.Context, string) ([]byte, error) {
 	return []byte{0x89, 'P', 'N', 'G'}, nil
+}
+
+func (f *fakeADB) InstallAPK(_ context.Context, _ string, localAPKPath string) (string, error) {
+	f.lastInstall = localAPKPath
+	return "Success", nil
+}
+
+func (f *fakeADB) PushFile(_ context.Context, _ string, _ string, remotePath string) (string, error) {
+	f.lastPushRemote = remotePath
+	return "1 file pushed", nil
+}
+
+func (f *fakeADB) StartLogcat(context.Context, string, int) (*exec.Cmd, io.ReadCloser, error) {
+	return nil, io.NopCloser(strings.NewReader("")), nil
+}
+
+func (f *fakeADB) ClearLogcat(context.Context, string) error {
+	return nil
 }
 
 func TestHealthAndDevicesEndpoints(t *testing.T) {
@@ -110,6 +134,54 @@ func TestParseDevicesOutput(t *testing.T) {
 	}
 	if devs[1].Serial != "192.168.1.50:5555" || devs[1].Transport != "tcp" || devs[1].State != "unauthorized" {
 		t.Fatalf("unexpected second device: %+v", devs[1])
+	}
+}
+
+func TestInstallAPKAndPushFileEndpoints(t *testing.T) {
+	cfg := config.Config{DefaultMaxSize: 1080, DefaultBitRate: 4000000, DefaultMaxFPS: 60}
+	fake := &fakeADB{}
+	srv := NewHandler(cfg, fake, scrcpy.NewSessionManager(nil, "", scrcpy.StreamParams{})).Routes()
+
+	buildMultipart := func(filename string, content string) (*bytes.Buffer, string) {
+		var body bytes.Buffer
+		w := multipart.NewWriter(&body)
+		fw, err := w.CreateFormFile("file", filename)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = fw.Write([]byte(content))
+		_ = w.Close()
+		return &body, w.FormDataContentType()
+	}
+
+	// Valid .apk upload
+	body, ctype := buildMultipart("demo.apk", "fake-apk-bytes")
+	req := httptest.NewRequest(http.MethodPost, "/api/devices/abc123/install", body)
+	req.Header.Set("Content-Type", ctype)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || fake.lastInstall == "" {
+		t.Fatalf("install failed: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Non-APK rejected on /install
+	body, ctype = buildMultipart("notes.txt", "hello")
+	req = httptest.NewRequest(http.MethodPost, "/api/devices/abc123/install", body)
+	req.Header.Set("Content-Type", ctype)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for non-apk on /install, got %d", rec.Code)
+	}
+
+	// Normal file pushed to /sdcard/Download/
+	body, ctype = buildMultipart("notes.txt", "hello")
+	req = httptest.NewRequest(http.MethodPost, "/api/devices/abc123/push", body)
+	req.Header.Set("Content-Type", ctype)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || fake.lastPushRemote != "/sdcard/Download/notes.txt" {
+		t.Fatalf("push failed: code=%d remote=%q body=%s", rec.Code, fake.lastPushRemote, rec.Body.String())
 	}
 }
 

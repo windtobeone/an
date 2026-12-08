@@ -54,7 +54,20 @@ const (
 
 	MaxInjectTextBytes     = 300
 	MaxClipboardTextBytes  = (1 << 18) - 14
+
+	// Device -> Client messages (scrcpy v5.0.1 device_msg.h)
+	DeviceMsgClipboard    uint8 = 0
+	DeviceMsgAckClipboard uint8 = 1
+	DeviceMsgUHIDOutput   uint8 = 2
+	DeviceMsgMaxSize            = 1 << 18
 )
+
+// DeviceMessage represents a parsed upstream message from scrcpy-server on controlSocket.
+type DeviceMessage struct {
+	Type     uint8
+	Text     string
+	Sequence uint64
+}
 
 // PacketHeader represents a decoded 12-byte scrcpy video stream header.
 type PacketHeader struct {
@@ -213,6 +226,57 @@ func EncodeSetDisplayPower(on bool) []byte {
 // EncodeSimpleControl serializes single-byte control messages (expand/collapse/rotate/reset_video).
 func EncodeSimpleControl(msgType uint8) []byte {
 	return []byte{msgType}
+}
+
+// ReadDeviceMessage reads and deserializes one scrcpy v5.0.1 device message from controlSocket.
+func ReadDeviceMessage(r io.Reader) (DeviceMessage, error) {
+	var typeBuf [1]byte
+	if _, err := io.ReadFull(r, typeBuf[:]); err != nil {
+		return DeviceMessage{}, err
+	}
+
+	msg := DeviceMessage{Type: typeBuf[0]}
+	switch msg.Type {
+	case DeviceMsgClipboard:
+		var lenBuf [4]byte
+		if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
+			return DeviceMessage{}, err
+		}
+		n := binary.BigEndian.Uint32(lenBuf[:])
+		if n > DeviceMsgMaxSize-5 {
+			return DeviceMessage{}, fmt.Errorf("clipboard message too large: %d", n)
+		}
+		buf := make([]byte, n)
+		if n > 0 {
+			if _, err := io.ReadFull(r, buf); err != nil {
+				return DeviceMessage{}, err
+			}
+		}
+		msg.Text = string(buf)
+		return msg, nil
+	case DeviceMsgAckClipboard:
+		var seqBuf [8]byte
+		if _, err := io.ReadFull(r, seqBuf[:]); err != nil {
+			return DeviceMessage{}, err
+		}
+		msg.Sequence = binary.BigEndian.Uint64(seqBuf[:])
+		return msg, nil
+	case DeviceMsgUHIDOutput:
+		var hdr [4]byte
+		if _, err := io.ReadFull(r, hdr[:]); err != nil {
+			return DeviceMessage{}, err
+		}
+		size := binary.BigEndian.Uint16(hdr[2:4])
+		if size > 0 {
+			discard := make([]byte, size)
+			if _, err := io.ReadFull(r, discard); err != nil {
+				return DeviceMessage{}, err
+			}
+		}
+		return msg, nil
+	default:
+		return DeviceMessage{}, fmt.Errorf("unknown device message type: %d", msg.Type)
+	}
 }
 
 func clampFloat(v, minVal, maxVal float32) float32 {

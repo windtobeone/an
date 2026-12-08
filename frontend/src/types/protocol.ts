@@ -28,7 +28,23 @@ export interface StatusEvent {
   message?: string
 }
 
-export type ServerTextEvent = SessionEvent | StatusEvent
+export interface ClipboardEvent {
+  type: 'clipboard'
+  text: string
+}
+
+export type ServerTextEvent = SessionEvent | StatusEvent | ClipboardEvent
+
+export type LogcatServerEvent =
+  | {
+      type: 'logs'
+      lines: string[]
+    }
+  | {
+      type: 'status'
+      state: 'streaming' | 'stopped' | 'error'
+      message?: string
+    }
 
 export type TouchAction = 'down' | 'move' | 'up'
 export type KeyAction = 'down' | 'up'
