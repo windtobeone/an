@@ -108,8 +108,13 @@
     tunnel_forward=true video_codec=h264 send_device_meta=true \
     send_frame_meta=true send_dummy_byte=true send_stream_meta=true \
     clipboard_autosync=false stay_awake=true \
+    video_codec_options=i-frame-interval=2,max-bframes=0 \
     max_size=<MaxSize> video_bit_rate=<BitRate> max_fps=<MaxFps>
   ```
+- **防花屏与关键帧自愈规范**：
+  1. **编码端**：通过 `video_codec_options=i-frame-interval=2,max-bframes=0` 禁用 B 帧并缩短自然关键帧周期至 2 秒。
+  2. **服务端分发**：每个 WebSocket 客户端维护独立的 `waitingForKey` 状态；当发送队列满导致任意帧被丢弃时，立即将该客户端标记为 `waitingForKey = true`（丢弃后续 P 帧直到收到完整 `config + IDR`），并节流向设备下发 `RESET_VIDEO`（冷却 1 秒）触发瞬时关键帧恢复。
+  3. **前端解码端**：`WebCodecs` 与 `MSE` 解码器在触发背压跳帧、解码器异常或收到新 `isConfig` 配置包时，均立即重置 `waitingForKey = true` 并节流发送 `{"type":"action","name":"reset_video"}`，确保参考帧链永不带病解码。
 - ADB 隧道连接：优先通过 ADB Smartsocket 协议直接建立设备隧道（连接 `ADB_SERVER_SOCKET` 或默认 `127.0.0.1:5037`，依次发送 `host:transport:<serial>` 与 `localabstract:scrcpy_<scid>`），无需额外占用的宿主机 `adb forward` 本地端口，天然兼容容器外部 `ADB_SERVER_SOCKET` 代理模式。
 
 ### 3.1 连接握手与视频流协议（`videoSocket` -> Go）

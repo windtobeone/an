@@ -73,7 +73,8 @@ type OutgoingMessage struct {
 
 // Client represents one subscribed WebSocket viewer/controller.
 type Client struct {
-	Send chan OutgoingMessage
+	Send          chan OutgoingMessage
+	waitingForKey atomic.Bool
 }
 
 // Session manages one active scrcpy-server process and its subscribed WebSocket clients.
@@ -93,6 +94,7 @@ type Session struct {
 	controlConn   net.Conn
 	controlMu     sync.Mutex
 	clipboardSeq  atomic.Uint64
+	lastResetNs   atomic.Int64
 	streamCancel  context.CancelFunc
 	streamDone    chan struct{}
 	idleTimer     *time.Timer
@@ -198,6 +200,7 @@ func (s *Session) addClient(client *Client, startNow bool) {
 
 	// Joining an already-active stream: replay session metadata + SPS/PPS and request IDR.
 	if width > 0 && height > 0 {
+		client.waitingForKey.Store(true)
 		s.sendJSON(client, SessionInfo{
 			Type:       "session",
 			Serial:     s.serial,
@@ -213,7 +216,7 @@ func (s *Session) addClient(client *Client, startNow bool) {
 			default:
 			}
 		}
-		_ = s.writeControl(EncodeSimpleControl(MsgResetVideo))
+		s.requestResetVideoThrottled()
 	} else {
 		s.sendJSON(client, StatusEvent{Type: "status", State: "connecting", Message: "Starting scrcpy stream..."})
 	}
@@ -371,6 +374,10 @@ func (s *Session) runStreamLoop(ctx context.Context, done chan struct{}, params 
 			s.mu.Lock()
 			s.width = hdr.Width
 			s.height = hdr.Height
+			s.configFrame = nil
+			for c := range s.clients {
+				c.waitingForKey.Store(true)
+			}
 			s.mu.Unlock()
 
 			s.broadcastJSON(SessionInfo{
@@ -405,7 +412,7 @@ func (s *Session) runStreamLoop(ctx context.Context, done chan struct{}, params 
 			s.mu.Unlock()
 		}
 
-		s.broadcastBinary(wsFrame)
+		s.broadcastVideoFrame(hdr.IsConfig, hdr.IsKeyFrame, wsFrame)
 	}
 }
 
@@ -610,16 +617,74 @@ func (s *Session) writeControl(payload []byte) error {
 	return err
 }
 
-func (s *Session) broadcastBinary(data []byte) {
+// broadcastVideoFrame fans out video frames while protecting each client's
+// H.264 reference chain: if a client drops any frame due to backpressure, it
+// skips subsequent delta frames until a fresh keyframe arrives.
+func (s *Session) broadcastVideoFrame(isConfig, isKeyFrame bool, data []byte) {
+	needReset := false
+
 	s.mu.RLock()
+	configFrame := s.configFrame
 	for c := range s.clients {
+		if isConfig {
+			select {
+			case c.Send <- OutgoingMessage{IsBinary: true, Data: data}:
+			default:
+				c.waitingForKey.Store(true)
+				needReset = true
+			}
+			continue
+		}
+
+		if c.waitingForKey.Load() {
+			if !isKeyFrame {
+				continue
+			}
+			// Ensure client has latest SPS/PPS before accepting the recovery IDR frame.
+			if len(configFrame) > 0 {
+				if cap(c.Send)-len(c.Send) < 2 {
+					needReset = true
+					continue
+				}
+				select {
+				case c.Send <- OutgoingMessage{IsBinary: true, Data: configFrame}:
+				default:
+					needReset = true
+					continue
+				}
+			}
+			select {
+			case c.Send <- OutgoingMessage{IsBinary: true, Data: data}:
+				c.waitingForKey.Store(false)
+			default:
+				needReset = true
+			}
+			continue
+		}
+
 		select {
 		case c.Send <- OutgoingMessage{IsBinary: true, Data: data}:
 		default:
-			// Drop frame for slow viewer to prevent latency buildup.
+			c.waitingForKey.Store(true)
+			needReset = true
 		}
 	}
 	s.mu.RUnlock()
+
+	if needReset {
+		s.requestResetVideoThrottled()
+	}
+}
+
+func (s *Session) requestResetVideoThrottled() {
+	now := time.Now().UnixNano()
+	prev := s.lastResetNs.Load()
+	if now-prev < int64(time.Second) {
+		return
+	}
+	if s.lastResetNs.CompareAndSwap(prev, now) {
+		_ = s.writeControl(EncodeSimpleControl(MsgResetVideo))
+	}
 }
 
 func (s *Session) broadcastJSON(v any) {

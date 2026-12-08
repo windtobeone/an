@@ -10,10 +10,16 @@ export class MSEDecoderAdapter implements VideoDecoderAdapter {
   private waitingForKey = true
   private onFrameDecoded?: () => void
   private onError?: (err: string) => void
+  private onRequestKeyframe?: () => void
 
-  constructor(callbacks?: { onFrameDecoded?: () => void; onError?: (err: string) => void }) {
+  constructor(callbacks?: {
+    onFrameDecoded?: () => void
+    onError?: (err: string) => void
+    onRequestKeyframe?: () => void
+  }) {
     this.onFrameDecoded = callbacks?.onFrameDecoded
     this.onError = callbacks?.onError
+    this.onRequestKeyframe = callbacks?.onRequestKeyframe
   }
 
   init(container: HTMLElement, _width: number, _height: number): void {
@@ -52,6 +58,8 @@ export class MSEDecoderAdapter implements VideoDecoderAdapter {
       clearBuffer: true,
       debug: false,
       onError: (err) => {
+        this.waitingForKey = true
+        this.onRequestKeyframe?.()
         this.onError?.(typeof err === 'string' ? err : JSON.stringify(err))
       }
     })
@@ -63,6 +71,7 @@ export class MSEDecoderAdapter implements VideoDecoderAdapter {
   feedPacket(isConfig: boolean, isKeyFrame: boolean, _ptsUs: number, payload: Uint8Array): void {
     if (isConfig) {
       this.configPayload = new Uint8Array(payload)
+      this.waitingForKey = true
       return
     }
     if (!this.jmuxer) {

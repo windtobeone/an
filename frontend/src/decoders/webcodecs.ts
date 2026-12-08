@@ -14,10 +14,16 @@ export class WebCodecsDecoderAdapter implements VideoDecoderAdapter {
   private configPayload: Uint8Array | null = null
   private onFrameDecoded?: () => void
   private onError?: (err: string) => void
+  private onRequestKeyframe?: () => void
 
-  constructor(callbacks?: { onFrameDecoded?: () => void; onError?: (err: string) => void }) {
+  constructor(callbacks?: {
+    onFrameDecoded?: () => void
+    onError?: (err: string) => void
+    onRequestKeyframe?: () => void
+  }) {
     this.onFrameDecoded = callbacks?.onFrameDecoded
     this.onError = callbacks?.onError
+    this.onRequestKeyframe = callbacks?.onRequestKeyframe
   }
 
   init(container: HTMLElement, width: number, height: number): void {
@@ -80,8 +86,10 @@ export class WebCodecsDecoderAdapter implements VideoDecoderAdapter {
       return
     }
 
-    // Backpressure protection: drop non-key frames if decoder queue builds up
+    // Backpressure protection: drop P-frames if decoder queue builds up and resync on next IDR
     if (this.decoder.decodeQueueSize > 8 && !isKeyFrame) {
+      this.waitingForKey = true
+      this.onRequestKeyframe?.()
       return
     }
 
@@ -94,6 +102,7 @@ export class WebCodecsDecoderAdapter implements VideoDecoderAdapter {
       this.decoder.decode(chunk)
     } catch (err) {
       this.waitingForKey = true
+      this.onRequestKeyframe?.()
       this.onError?.(err instanceof Error ? err.message : String(err))
     }
   }
@@ -109,6 +118,7 @@ export class WebCodecsDecoderAdapter implements VideoDecoderAdapter {
         error: (err) => {
           this.configured = false
           this.waitingForKey = true
+          this.onRequestKeyframe?.()
           this.onError?.(err.message)
         }
       })

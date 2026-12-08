@@ -29,6 +29,14 @@ const activeTouchId = ref<number | null>(null)
 let adapter: VideoDecoderAdapter | null = null
 let frameCounter = 0
 let fpsTimer: number | null = null
+let lastKeyframeReqMs = 0
+
+function requestKeyframeThrottled() {
+  const now = Date.now()
+  if (now - lastKeyframeReqMs < 1500) return
+  lastKeyframeReqMs = now
+  emit('control', { type: 'action', name: 'reset_video' })
+}
 
 const effectiveDecoderKind = computed<DecoderKind>(() => {
   if (props.preferredDecoder === 'mse') return 'mse'
@@ -62,6 +70,9 @@ function setupDecoder() {
     },
     onError: (msg: string) => {
       decoderError.value = msg
+    },
+    onRequestKeyframe: () => {
+      requestKeyframeThrottled()
     }
   }
 

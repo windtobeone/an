@@ -225,7 +225,7 @@ func (m *Manager) Screencap(ctx context.Context, serial string) ([]byte, error) 
 // StartScrcpyServer starts scrcpy-server v5.0.1 via app_process on the device.
 func (m *Manager) StartScrcpyServer(ctx context.Context, serial string, remoteJar string, opts ScrcpyLaunchOpts) (*exec.Cmd, io.ReadCloser, error) {
 	serverCmd := fmt.Sprintf(
-		"CLASSPATH=%s app_process / com.genymobile.scrcpy.Server 5.0.1 scid=%s log_level=info video=true audio=false control=true tunnel_forward=true video_codec=h264 send_device_meta=true send_frame_meta=true send_dummy_byte=true send_stream_meta=true clipboard_autosync=false stay_awake=true max_size=%d video_bit_rate=%d max_fps=%d",
+		"CLASSPATH=%s app_process / com.genymobile.scrcpy.Server 5.0.1 scid=%s log_level=info video=true audio=false control=true tunnel_forward=true video_codec=h264 send_device_meta=true send_frame_meta=true send_dummy_byte=true send_stream_meta=true clipboard_autosync=false stay_awake=true video_codec_options=i-frame-interval=2,max-bframes=0 max_size=%d video_bit_rate=%d max_fps=%d",
 		remoteJar,
 		opts.SCID,
 		opts.MaxSize,
