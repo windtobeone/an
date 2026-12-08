@@ -27,8 +27,14 @@ const mediaHostRef = ref<HTMLElement | null>(null)
 const decoderError = ref('')
 const activePointerDown = ref(false)
 const activeTouchId = ref<number | null>(null)
+const isPinching = ref(false)
+const pinchPoint = ref<{ x: number; y: number } | null>(null)
 const isDraggingFile = ref(false)
 let dragDepth = 0
+let wheelPinching = false
+
+const POINTER_PRIMARY = -2
+const POINTER_VIRTUAL = -3
 
 let adapter: VideoDecoderAdapter | null = null
 let frameCounter = 0
@@ -108,6 +114,18 @@ function getMediaRect(): DOMRect | null {
   return (child ?? host).getBoundingClientRect()
 }
 
+function emitPinchTouch(action: 'down' | 'move' | 'up', x: number, y: number) {
+  emit('control', { type: 'touch', action, x, y, pointerId: POINTER_PRIMARY, buttons: 0 })
+  emit('control', {
+    type: 'touch',
+    action,
+    x: 1 - x,
+    y: 1 - y,
+    pointerId: POINTER_VIRTUAL,
+    buttons: 0
+  })
+}
+
 function onPointerDown(e: PointerEvent) {
   if (e.button !== 0 && e.pointerType === 'mouse') return
   const rect = getMediaRect()
@@ -119,7 +137,15 @@ function onPointerDown(e: PointerEvent) {
   activeTouchId.value = e.pointerId
 
   const { x, y } = normalizePointerPosition(e.clientX, e.clientY, rect)
-  emit('control', { type: 'touch', action: 'down', x, y, buttons: 0 })
+  if (e.ctrlKey || e.altKey) {
+    isPinching.value = true
+    pinchPoint.value = { x, y }
+    emitPinchTouch('down', x, y)
+  } else {
+    isPinching.value = false
+    pinchPoint.value = null
+    emit('control', { type: 'touch', action: 'down', x, y, pointerId: POINTER_PRIMARY, buttons: 0 })
+  }
 }
 
 function onPointerMove(e: PointerEvent) {
@@ -127,7 +153,12 @@ function onPointerMove(e: PointerEvent) {
   const rect = getMediaRect()
   if (!rect) return
   const { x, y } = normalizePointerPosition(e.clientX, e.clientY, rect)
-  emit('control', { type: 'touch', action: 'move', x, y, buttons: 0 })
+  if (isPinching.value) {
+    pinchPoint.value = { x, y }
+    emitPinchTouch('move', x, y)
+  } else {
+    emit('control', { type: 'touch', action: 'move', x, y, pointerId: POINTER_PRIMARY, buttons: 0 })
+  }
 }
 
 function onPointerUp(e: PointerEvent) {
@@ -136,9 +167,19 @@ function onPointerUp(e: PointerEvent) {
   activeTouchId.value = null
 
   const rect = getMediaRect()
-  if (!rect) return
+  if (!rect) {
+    isPinching.value = false
+    pinchPoint.value = null
+    return
+  }
   const { x, y } = normalizePointerPosition(e.clientX, e.clientY, rect)
-  emit('control', { type: 'touch', action: 'up', x, y, buttons: 0 })
+  if (isPinching.value) {
+    emitPinchTouch('up', x, y)
+    isPinching.value = false
+    pinchPoint.value = null
+  } else {
+    emit('control', { type: 'touch', action: 'up', x, y, pointerId: POINTER_PRIMARY, buttons: 0 })
+  }
 }
 
 function onContextMenu(e: MouseEvent) {
@@ -151,6 +192,26 @@ function onWheel(e: WheelEvent) {
   e.preventDefault()
   const rect = getMediaRect()
   if (!rect) return
+
+  // Ctrl + Wheel simulates a quick 2-finger pinch zoom around screen center.
+  if (e.ctrlKey && !e.altKey) {
+    if (wheelPinching || e.deltaY === 0) return
+    wheelPinching = true
+    const zoomIn = e.deltaY < 0
+    const startOff = zoomIn ? 0.08 : 0.24
+    const midOff = 0.16
+    const endOff = zoomIn ? 0.24 : 0.08
+
+    emitPinchTouch('down', 0.5 + startOff, 0.5 + startOff)
+    window.setTimeout(() => emitPinchTouch('move', 0.5 + midOff, 0.5 + midOff), 25)
+    window.setTimeout(() => emitPinchTouch('move', 0.5 + endOff, 0.5 + endOff), 50)
+    window.setTimeout(() => {
+      emitPinchTouch('up', 0.5 + endOff, 0.5 + endOff)
+      wheelPinching = false
+    }, 75)
+    return
+  }
+
   const { x, y } = normalizePointerPosition(e.clientX, e.clientY, rect)
   const vscroll = e.deltaY === 0 ? 0 : e.deltaY > 0 ? -1.5 : 1.5
   const hscroll = e.deltaX === 0 ? 0 : e.deltaX > 0 ? -1.5 : 1.5
@@ -340,6 +401,17 @@ defineExpose({ feedVideoPacket })
     >
       <div ref="mediaHostRef" class="media-host"></div>
 
+      <template v-if="isPinching && pinchPoint">
+        <span
+          class="pinch-dot primary"
+          :style="{ left: `${pinchPoint.x * 100}%`, top: `${pinchPoint.y * 100}%` }"
+        ></span>
+        <span
+          class="pinch-dot virtual"
+          :style="{ left: `${(1 - pinchPoint.x) * 100}%`, top: `${(1 - pinchPoint.y) * 100}%` }"
+        ></span>
+      </template>
+
       <div v-if="streamState !== 'streaming'" class="stage-overlay">
         <div class="overlay-badge">
           <span class="pulse-dot" :class="streamState"></span>
@@ -483,6 +555,24 @@ defineExpose({ feedVideoPacket })
   color: #e0f2fe;
   font-size: 13px;
   font-weight: 500;
+}
+
+.pinch-dot {
+  position: absolute;
+  width: 24px;
+  height: 24px;
+  margin-left: -12px;
+  margin-top: -12px;
+  border-radius: 50%;
+  border: 2px solid #38bdf8;
+  background: rgba(56, 189, 248, 0.25);
+  pointer-events: none;
+  z-index: 15;
+}
+
+.pinch-dot.virtual {
+  border-color: #f472b6;
+  background: rgba(244, 114, 182, 0.25);
 }
 </style>
 

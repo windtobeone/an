@@ -38,6 +38,7 @@ const (
 	// Pointer IDs
 	PointerIDMouse         uint64 = ^uint64(0) // -1
 	PointerIDGenericFinger uint64 = ^uint64(1) // -2
+	PointerIDVirtualFinger uint64 = ^uint64(2) // -3
 
 	// Android MotionEvent actions
 	MotionActionDown uint8 = 0

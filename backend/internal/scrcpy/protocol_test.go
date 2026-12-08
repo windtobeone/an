@@ -65,6 +65,11 @@ func TestEncodeTouchAndKeycode(t *testing.T) {
 		t.Fatalf("expected full pressure 0xffff, got 0x%x", binary.BigEndian.Uint16(touch[22:24]))
 	}
 
+	vfTouch := EncodeTouch(MotionActionMove, PointerIDVirtualFinger, 200, 400, 1080, 2400, 1.0, 0, 0)
+	if binary.BigEndian.Uint64(vfTouch[2:10]) != PointerIDVirtualFinger {
+		t.Fatalf("expected PointerIDVirtualFinger, got 0x%x", binary.BigEndian.Uint64(vfTouch[2:10]))
+	}
+
 	key := EncodeKeycode(KeyActionDown, 4, 0, 0)
 	if len(key) != 14 || key[0] != MsgInjectKeycode || binary.BigEndian.Uint32(key[2:6]) != 4 {
 		t.Fatalf("unexpected keycode frame: %x", key)

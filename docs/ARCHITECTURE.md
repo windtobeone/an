@@ -224,9 +224,9 @@
 
 全部为 **Text Frame（JSON）**，坐标采用 `[0.0, 1.0]` 归一化浮点值（由后端结合当前实时的 `width x height` 映射为设备像素坐标，彻底避免横竖屏切换瞬间的坐标错位）：
 
-- `touch`：
+- `touch`（支持单指及双指捏合缩放：`pointerId` 默认 `-2` 为主触控指，`-3` 为虚拟对称第二指 `SC_POINTER_ID_VIRTUAL_FINGER`）：
   ```json
-  {"type":"touch","action":"down|move|up","x":0.5,"y":0.5,"pointerId":-1,"buttons":1}
+  {"type":"touch","action":"down|move|up","x":0.5,"y":0.5,"pointerId":-2,"buttons":1}
   ```
 - `scroll`：
   ```json
@@ -306,3 +306,8 @@
 
 - **健康检查**：`debugger` 服务配置 Docker `healthcheck`（间隔 `15s`、超时 `5s`、重试 `3` 次，探测 `curl -fsS http://127.0.0.1:8080/api/health`）。
 - **日志轮转**：`debugger` 与 `caddy` 服务均配置 `json-file` 日志驱动上限 `max-size: "10m"`、`max-file: "3"`，防止长期调试导致磁盘膨胀。
+
+### 5.5 断线自动重连与双指缩放规范
+
+- **断线 / USB 重插自动重连**：非用户主动点击“停止投屏”而导致的推流中断（`stopped` / `error` / WebSocket 断开），前端自动开启指数退避轮询（`1.5s -> 3s -> 5s`，上限 5 秒）请求 `/api/devices`；一旦检测到目标 `serial` 重新进入 `device` 在线状态，立即自动重建推流并恢复交互；用户可随时点击“停止/取消重连”终止重试。
+- **双指捏合缩放（Pinch-to-Zoom）**：前端按住 `Ctrl` 或 `Alt` 拖动鼠标（或 `Ctrl + 滚轮`）时，同步向后端注入主指（`pointerId: -2`）与中心对称虚拟指（`pointerId: -3`，坐标 `(1-x, 1-y)`）的 `down -> move -> up` 事件，并在画布上绘制双指视觉指示圆环。

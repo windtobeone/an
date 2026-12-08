@@ -2,6 +2,8 @@ package scrcpy
 
 import (
 	"context"
+	"encoding/binary"
+	"net"
 	"testing"
 )
 
@@ -82,6 +84,35 @@ func TestSessionClearsStreamStateOnExit(t *testing.T) {
 	defer sess.mu.RUnlock()
 	if sess.streamCancel != nil || sess.streamDone != nil || sess.width != 0 || sess.height != 0 || sess.configFrame != nil {
 		t.Fatalf("expected session stream state to be cleared on exit")
+	}
+}
+
+func TestHandleTouchVirtualFinger(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	sess := &Session{
+		width:       1080,
+		height:      2400,
+		controlConn: c1,
+	}
+
+	done := make(chan []byte, 1)
+	go func() {
+		buf := make([]byte, 32)
+		_, _ = c2.Read(buf)
+		done <- buf
+	}()
+
+	raw := []byte(`{"type":"touch","action":"down","x":0.25,"y":0.25,"pointerId":-3}`)
+	if err := sess.HandleClientMessage(raw); err != nil {
+		t.Fatalf("HandleClientMessage failed: %v", err)
+	}
+
+	pkt := <-done
+	if pkt[0] != MsgInjectTouch || binary.BigEndian.Uint64(pkt[2:10]) != PointerIDVirtualFinger {
+		t.Fatalf("expected PointerIDVirtualFinger (0x%x), got 0x%x", PointerIDVirtualFinger, binary.BigEndian.Uint64(pkt[2:10]))
 	}
 }
 

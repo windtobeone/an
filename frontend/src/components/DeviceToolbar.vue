@@ -131,6 +131,7 @@ function onFileChange(e: Event) {
       <div class="group-title">操作提示</div>
       <ul>
         <li>左键点击 / 按住拖拽：触控点击与滑动</li>
+        <li>Ctrl/Alt + 拖拽 或 Ctrl + 滚轮：双指捏合缩放</li>
         <li>鼠标滚轮：页面上下 / 左右滚动</li>
         <li>鼠标右键：快捷返回（Back）</li>
         <li>点击画面聚焦后：支持键盘直输与 Ctrl+V 粘贴</li>

@@ -37,9 +37,14 @@ const deviceName = ref('')
 const width = ref(0)
 const height = ref(0)
 const fps = ref(0)
+const autoReconnect = ref(true)
+const isReconnecting = ref(false)
 
 const stageRef = ref<InstanceType<typeof StreamStage> | null>(null)
 let ws: WebSocket | null = null
+let manualStop = false
+let reconnectAttempts = 0
+let reconnectTimer: number | null = null
 
 const isStreaming = computed(() => streamState.value === 'streaming' || streamState.value === 'connecting')
 const selectedDevice = computed(() => devices.value.find((d) => d.serial === selectedSerial.value) ?? null)
@@ -121,9 +126,58 @@ async function enableTCPIP() {
   }
 }
 
+function clearReconnectTimer() {
+  if (reconnectTimer !== null) {
+    clearTimeout(reconnectTimer)
+    reconnectTimer = null
+  }
+  isReconnecting.value = false
+}
+
+function closeActiveSocket() {
+  if (ws) {
+    ws.onopen = null
+    ws.onmessage = null
+    ws.onerror = null
+    ws.onclose = null
+    ws.close()
+    ws = null
+  }
+}
+
+function scheduleReconnect(reason: string) {
+  if (manualStop || !autoReconnect.value || !selectedSerial.value || reconnectTimer !== null) {
+    return
+  }
+  const delays = [1500, 3000, 5000]
+  const delayMs = delays[Math.min(reconnectAttempts, delays.length - 1)]
+  reconnectAttempts++
+  isReconnecting.value = true
+  statusMessage.value = `${reason}，${(delayMs / 1000).toFixed(1)} 秒后检测设备重连 (第 ${reconnectAttempts} 次)...`
+
+  reconnectTimer = window.setTimeout(async () => {
+    reconnectTimer = null
+    if (manualStop || !autoReconnect.value || !selectedSerial.value) {
+      isReconnecting.value = false
+      return
+    }
+    await refreshDevices()
+    const online = devices.value.some(
+      (d) => d.serial === selectedSerial.value && d.state === 'device'
+    )
+    if (online) {
+      startStream()
+    } else {
+      scheduleReconnect('等待设备重新接入')
+    }
+  }, delayMs)
+}
+
 function startStream() {
   if (!selectedSerial.value) return
-  stopStream()
+  manualStop = false
+  clearReconnectTimer()
+  closeActiveSocket()
 
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
   const params = new URLSearchParams({
@@ -150,6 +204,13 @@ function startStream() {
       } else if (msg.type === 'status') {
         streamState.value = msg.state
         if (msg.message) statusMessage.value = msg.message
+        if (msg.state === 'streaming') {
+          reconnectAttempts = 0
+          clearReconnectTimer()
+        } else if ((msg.state === 'stopped' || msg.state === 'error') && !manualStop) {
+          closeActiveSocket()
+          scheduleReconnect(msg.message || '投屏流已中断')
+        }
       } else if (msg.type === 'clipboard') {
         deviceClipboard.value = msg.text
         if (autoSyncClipboard.value && window.isSecureContext && navigator.clipboard?.writeText) {
@@ -178,19 +239,21 @@ function startStream() {
   }
 
   ws.onclose = () => {
-    if (streamState.value !== 'error') {
-      streamState.value = 'stopped'
-      statusMessage.value = '投屏连接已断开'
-    }
     ws = null
+    if (!manualStop) {
+      if (streamState.value !== 'error') {
+        streamState.value = 'stopped'
+      }
+      scheduleReconnect('投屏连接已断开')
+    }
   }
 }
 
 function stopStream() {
-  if (ws) {
-    ws.close()
-    ws = null
-  }
+  manualStop = true
+  reconnectAttempts = 0
+  clearReconnectTimer()
+  closeActiveSocket()
   streamState.value = 'idle'
   statusMessage.value = '已停止投屏'
   width.value = 0
@@ -344,15 +407,22 @@ onBeforeUnmount(() => {
           {{ showLogcat ? '收起 Logcat' : '实时 Logcat' }}
         </button>
 
+        <label class="reconnect-toggle" title="USB 插拔或断线后自动轮询重连">
+          <input v-model="autoReconnect" type="checkbox" />
+          <span>断线重连</span>
+        </label>
+
         <button
-          v-if="!isStreaming"
+          v-if="!isStreaming && !isReconnecting"
           class="btn-start"
           :disabled="!selectedSerial"
           @click="startStream"
         >
           开始投屏
         </button>
-        <button v-else class="btn-stop" @click="stopStream">停止投屏</button>
+        <button v-else class="btn-stop" @click="stopStream">
+          {{ isReconnecting ? '取消重连' : '停止投屏' }}
+        </button>
       </div>
     </header>
 
@@ -509,6 +579,15 @@ button:disabled {
   border-color: #ef4444;
   color: #fff;
   font-weight: 600;
+}
+
+.reconnect-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: #cbd5e1;
+  cursor: pointer;
 }
 
 .banner {
