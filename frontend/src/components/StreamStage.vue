@@ -458,6 +458,9 @@ defineExpose({ feedVideoPacket })
   gap: 12px;
   outline: none;
   padding: 12px;
+  background-color: var(--bg-app);
+  background-image: radial-gradient(var(--stage-dot) 1px, transparent 1px);
+  background-size: 20px 20px;
 }
 
 .paste-catcher {
@@ -478,10 +481,10 @@ defineExpose({ feedVideoPacket })
   height: 100%;
   max-height: 100%;
   max-width: 100%;
-  background: #070a10;
-  border-radius: 20px;
-  border: 2px solid #263042;
-  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+  background: var(--phone-screen);
+  border-radius: 22px;
+  border: 3px solid var(--phone-bezel);
+  box-shadow: var(--shadow-phone);
   overflow: hidden;
   touch-action: none;
   user-select: none;

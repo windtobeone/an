@@ -4,9 +4,100 @@
   box-sizing: border-box;
 }
 
-:root {
-  color-scheme: dark;
+:root,
+:root[data-theme='light'] {
+  color-scheme: light;
   font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+
+  --bg-app: #f1f5f9;
+  --stage-dot: #cbd5e1;
+  --bg-surface: #ffffff;
+  --bg-popover: #ffffff;
+  --bg-input: #f8fafc;
+  --bg-btn: #f8fafc;
+  --bg-btn-hover: #eef2f7;
+  --bg-dock: rgba(255, 255, 255, 0.94);
+  --bg-logcat: #f8fafc;
+
+  --border-subtle: #e2e8f0;
+  --border-strong: #cbd5e1;
+
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+
+  --badge-bg: #f1f5f9;
+  --badge-text: #475569;
+  --badge-wc-bg: #ecfdf5;
+  --badge-wc-text: #15803d;
+  --badge-wc-border: #86efac;
+  --badge-mse-bg: #fffbeb;
+  --badge-mse-text: #b45309;
+  --badge-mse-border: #fcd34d;
+
+  --phone-bezel: #334155;
+  --phone-screen: #0f172a;
+  --shadow-phone: 0 20px 50px rgba(15, 23, 42, 0.18);
+  --shadow-card: 0 12px 32px rgba(15, 23, 42, 0.1);
+
+  --toast-bg: rgba(239, 246, 255, 0.96);
+  --toast-border: #3b82f6;
+  --toast-text: #1e40af;
+  --toast-err-bg: rgba(254, 242, 242, 0.96);
+  --toast-err-border: #ef4444;
+  --toast-err-text: #991b1b;
+
+  --log-err: #dc2626;
+  --log-warn: #d97706;
+  --log-info: #1e293b;
+  --log-dim: #64748b;
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+
+  --bg-app: #131b2e;
+  --stage-dot: #263452;
+  --bg-surface: #1b2538;
+  --bg-popover: #1e293b;
+  --bg-input: #121928;
+  --bg-btn: #25324a;
+  --bg-btn-hover: #314261;
+  --bg-dock: rgba(27, 37, 56, 0.94);
+  --bg-logcat: #101727;
+
+  --border-subtle: #2a3852;
+  --border-strong: #3b4d6e;
+
+  --text-primary: #f1f5f9;
+  --text-secondary: #cbd5e1;
+  --text-muted: #94a3b8;
+
+  --badge-bg: #25324a;
+  --badge-text: #cbd5e1;
+  --badge-wc-bg: rgba(22, 101, 52, 0.28);
+  --badge-wc-text: #4ade80;
+  --badge-wc-border: #166534;
+  --badge-mse-bg: rgba(146, 64, 14, 0.28);
+  --badge-mse-text: #fbbf24;
+  --badge-mse-border: #92400e;
+
+  --phone-bezel: #3b4b68;
+  --phone-screen: #0a0f1c;
+  --shadow-phone: 0 24px 60px rgba(0, 0, 0, 0.45);
+  --shadow-card: 0 18px 45px rgba(0, 0, 0, 0.45);
+
+  --toast-bg: rgba(23, 37, 84, 0.96);
+  --toast-border: #3b82f6;
+  --toast-text: #dbeafe;
+  --toast-err-bg: rgba(69, 10, 10, 0.96);
+  --toast-err-border: #ef4444;
+  --toast-err-text: #fecaca;
+
+  --log-err: #f87171;
+  --log-warn: #fbbf24;
+  --log-info: #cbd5e1;
+  --log-dim: #94a3b8;
 }
 
 html,
@@ -16,5 +107,6 @@ body,
   padding: 0;
   height: 100%;
   overflow: hidden;
-  background: #0b1120;
+  background: var(--bg-app);
+  color: var(--text-primary);
 }

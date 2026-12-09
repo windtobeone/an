@@ -180,8 +180,8 @@ onBeforeUnmount(() => {
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
-  background: #090e1a;
-  border-top: 1px solid #1f2937;
+  background: var(--bg-logcat);
+  border-top: 1px solid var(--border-subtle);
 }
 
 .logcat-header {
@@ -191,8 +191,8 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   gap: 8px;
   padding: 6px 12px;
-  background: #111827;
-  border-bottom: 1px solid #1f2937;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-subtle);
 }
 
 .logcat-title {
@@ -206,7 +206,7 @@ onBeforeUnmount(() => {
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  background: #64748b;
+  background: var(--text-muted);
 }
 
 .dot.streaming {
@@ -219,7 +219,7 @@ onBeforeUnmount(() => {
 
 .count,
 .status-txt {
-  color: #94a3b8;
+  color: var(--text-muted);
   font-size: 11px;
 }
 
@@ -231,9 +231,9 @@ onBeforeUnmount(() => {
 }
 
 .ctrl {
-  background: #1e293b;
-  color: #e2e8f0;
-  border: 1px solid #334155;
+  background: var(--bg-btn);
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
   border-radius: 6px;
   padding: 4px 8px;
   font-size: 12px;
@@ -241,6 +241,7 @@ onBeforeUnmount(() => {
 }
 
 .ctrl.search {
+  background: var(--bg-input);
   width: 190px;
   cursor: text;
 }
@@ -260,23 +261,23 @@ onBeforeUnmount(() => {
 }
 
 .lvl-err {
-  color: #f87171;
+  color: var(--log-err);
 }
 
 .lvl-warn {
-  color: #fbbf24;
+  color: var(--log-warn);
 }
 
 .lvl-info {
-  color: #cbd5e1;
+  color: var(--log-info);
 }
 
 .lvl-dim {
-  color: #64748b;
+  color: var(--log-dim);
 }
 
 .empty {
-  color: #64748b;
+  color: var(--text-muted);
   padding: 12px 0;
 }
 </style>

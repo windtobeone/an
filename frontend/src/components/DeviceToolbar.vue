@@ -108,8 +108,8 @@ function onFileChange(e: Event) {
 .toolbar {
   width: 280px;
   flex-shrink: 0;
-  background: #111827;
-  border-left: 1px solid #1f2937;
+  background: var(--bg-surface);
+  border-left: 1px solid var(--border-subtle);
   padding: 14px;
   display: flex;
   flex-direction: column;
@@ -127,7 +127,7 @@ function onFileChange(e: Event) {
   font-size: 12px;
   font-weight: 600;
   letter-spacing: 0.04em;
-  color: #94a3b8;
+  color: var(--text-muted);
 }
 
 .hidden-input {
@@ -135,9 +135,9 @@ function onFileChange(e: Event) {
 }
 
 button {
-  background: #1e293b;
-  color: #e2e8f0;
-  border: 1px solid #334155;
+  background: var(--bg-btn);
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
   border-radius: 8px;
   padding: 8px 10px;
   font-size: 12.5px;
@@ -146,8 +146,8 @@ button {
 }
 
 button:hover:not(:disabled) {
-  background: #273549;
-  border-color: #475569;
+  background: var(--bg-btn-hover);
+  border-color: #3b82f6;
 }
 
 button:disabled {
@@ -179,9 +179,9 @@ button:disabled {
 
 .text-box {
   width: 100%;
-  background: #0b1120;
-  color: #f1f5f9;
-  border: 1px solid #334155;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
   border-radius: 8px;
   padding: 8px 10px;
   font-size: 12.5px;
@@ -190,7 +190,7 @@ button:disabled {
 }
 
 .text-box.readonly {
-  color: #cbd5e1;
+  color: var(--text-secondary);
 }
 
 .checkbox-row {
@@ -198,21 +198,21 @@ button:disabled {
   align-items: center;
   gap: 6px;
   font-size: 12px;
-  color: #cbd5e1;
+  color: var(--text-secondary);
   cursor: pointer;
 }
 
 .hint {
   margin: 0;
   font-size: 11.5px;
-  color: #94a3b8;
+  color: var(--text-muted);
   line-height: 1.45;
 }
 
 .toolbar-footer {
   margin-top: auto;
   padding-top: 8px;
-  border-top: 1px solid #1f2937;
+  border-top: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -220,8 +220,8 @@ button:disabled {
 
 .help-btn {
   background: transparent;
-  border-color: #1f2937;
-  color: #94a3b8;
+  border-color: var(--border-subtle);
+  color: var(--text-muted);
   font-size: 12px;
   padding: 6px 8px;
 }
@@ -230,7 +230,7 @@ button:disabled {
   margin: 0;
   padding-left: 16px;
   font-size: 11.5px;
-  color: #94a3b8;
+  color: var(--text-muted);
   line-height: 1.6;
 }
 </style>

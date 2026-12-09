@@ -93,10 +93,10 @@ function downloadScreenshot() {
   align-items: center;
   gap: 4px;
   padding: 8px 6px;
-  background: rgba(17, 24, 39, 0.92);
-  border: 1px solid #1f2937;
+  background: var(--bg-dock);
+  border: 1px solid var(--border-subtle);
   border-radius: 14px;
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+  box-shadow: var(--shadow-card);
   flex-shrink: 0;
   max-height: 100%;
   overflow-y: auto;
@@ -109,23 +109,23 @@ button {
   align-items: center;
   justify-content: center;
   padding: 0;
-  background: #1e293b;
-  color: #cbd5e1;
-  border: 1px solid #334155;
+  background: var(--bg-btn);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-strong);
   border-radius: 8px;
   cursor: pointer;
   transition: background 0.15s, border-color 0.15s, color 0.15s;
 }
 
 button:hover:not(:disabled) {
-  background: #273549;
-  border-color: #60a5fa;
-  color: #f8fafc;
+  background: var(--bg-btn-hover);
+  border-color: #3b82f6;
+  color: var(--text-primary);
 }
 
 button.active {
-  background: #1d4ed8;
-  border-color: #60a5fa;
+  background: #2563eb;
+  border-color: #3b82f6;
   color: #fff;
 }
 
@@ -147,7 +147,8 @@ svg {
 .divider {
   width: 20px;
   height: 1px;
-  background: #1f2937;
+  background: var(--border-subtle);
   margin: 2px 0;
 }
 </style>
+

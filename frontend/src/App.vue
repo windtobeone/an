@@ -31,6 +31,20 @@ const autoSyncClipboard = ref(window.isSecureContext)
 const uploading = ref(false)
 const showLogcat = ref(false)
 const showSettings = ref(false)
+const theme = ref<'light' | 'dark'>(
+  localStorage.getItem('awd-theme') === 'dark' ? 'dark' : 'light'
+)
+
+function applyTheme(t: 'light' | 'dark') {
+  document.documentElement.setAttribute('data-theme', t)
+  localStorage.setItem('awd-theme', t)
+}
+
+function toggleTheme() {
+  theme.value = theme.value === 'light' ? 'dark' : 'light'
+}
+
+watch(theme, (t) => applyTheme(t), { immediate: true })
 
 const streamState = ref<'idle' | 'connecting' | 'streaming' | 'stopped' | 'error'>('idle')
 const statusMessage = ref('请选择设备并开始投屏')
@@ -473,6 +487,13 @@ onBeforeUnmount(() => {
         </button>
 
         <button
+          @click="toggleTheme"
+          :title="theme === 'light' ? '切换为柔和深色主题' : '切换为明亮浅色主题'"
+        >
+          {{ theme === 'light' ? '🌙 深色' : '☀ 浅色' }}
+        </button>
+
+        <button
           v-if="!isStreaming && !isReconnecting"
           class="btn-start"
           :disabled="!selectedSerial"
@@ -532,13 +553,13 @@ onBeforeUnmount(() => {
   overflow: hidden;
   display: flex;
   flex-direction: column;
-  background: #0b1120;
-  color: #e2e8f0;
+  background: var(--bg-app);
+  color: var(--text-primary);
 }
 
 .topbar {
-  background: #111827;
-  border-bottom: 1px solid #1f2937;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-subtle);
   padding: 8px 16px;
   display: flex;
   align-items: center;
@@ -559,7 +580,7 @@ onBeforeUnmount(() => {
   width: 9px;
   height: 9px;
   border-radius: 50%;
-  background: #64748b;
+  background: var(--text-muted);
   flex-shrink: 0;
 }
 
@@ -579,20 +600,22 @@ onBeforeUnmount(() => {
   font-size: 11px;
   padding: 2px 8px;
   border-radius: 999px;
-  background: #1e293b;
-  border: 1px solid #334155;
-  color: #94a3b8;
+  background: var(--badge-bg);
+  border: 1px solid var(--border-subtle);
+  color: var(--badge-text);
   white-space: nowrap;
 }
 
 .badge.webcodecs {
-  color: #4ade80;
-  border-color: #166534;
+  background: var(--badge-wc-bg);
+  color: var(--badge-wc-text);
+  border-color: var(--badge-wc-border);
 }
 
 .badge.mse {
-  color: #fbbf24;
-  border-color: #92400e;
+  background: var(--badge-mse-bg);
+  color: var(--badge-mse-text);
+  border-color: var(--badge-mse-border);
 }
 
 .controls-row {
@@ -611,15 +634,16 @@ onBeforeUnmount(() => {
 .text-input,
 button,
 select {
-  background: #1e293b;
-  color: #e2e8f0;
-  border: 1px solid #334155;
+  background: var(--bg-btn);
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
   border-radius: 7px;
   padding: 6px 10px;
   font-size: 12px;
 }
 
 .text-input {
+  background: var(--bg-input);
   flex: 1;
   min-width: 0;
 }
@@ -630,7 +654,7 @@ button {
 }
 
 button:hover:not(:disabled) {
-  background: #273549;
+  background: var(--bg-btn-hover);
 }
 
 button:disabled {
@@ -639,9 +663,13 @@ button:disabled {
 }
 
 .btn-active {
-  background: #1d4ed8;
+  background: #2563eb;
   border-color: #3b82f6;
   color: #fff;
+}
+
+.btn-active:hover:not(:disabled) {
+  background: #1d4ed8;
 }
 
 .btn-start {
@@ -662,6 +690,10 @@ button:disabled {
   font-weight: 600;
 }
 
+.btn-stop:hover:not(:disabled) {
+  background: #b91c1c;
+}
+
 .settings-wrap {
   position: relative;
 }
@@ -671,11 +703,11 @@ button:disabled {
   top: calc(100% + 8px);
   right: 0;
   width: 310px;
-  background: #0f172a;
-  border: 1px solid #334155;
+  background: var(--bg-popover);
+  border: 1px solid var(--border-strong);
   border-radius: 12px;
   padding: 14px;
-  box-shadow: 0 18px 45px rgba(0, 0, 0, 0.55);
+  box-shadow: var(--shadow-card);
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -691,7 +723,7 @@ button:disabled {
 .popover-title {
   font-size: 11.5px;
   font-weight: 600;
-  color: #94a3b8;
+  color: var(--text-muted);
 }
 
 .inline-group {
@@ -714,7 +746,7 @@ button:disabled {
   flex-direction: column;
   gap: 4px;
   font-size: 11px;
-  color: #94a3b8;
+  color: var(--text-muted);
 }
 
 .reconnect-toggle {
@@ -722,7 +754,7 @@ button:disabled {
   align-items: center;
   gap: 6px;
   font-size: 12px;
-  color: #cbd5e1;
+  color: var(--text-secondary);
   cursor: pointer;
 }
 
@@ -732,22 +764,22 @@ button:disabled {
   right: 20px;
   z-index: 70;
   max-width: 440px;
-  background: rgba(23, 37, 84, 0.96);
-  border: 1px solid #3b82f6;
-  color: #dbeafe;
+  background: var(--toast-bg);
+  border: 1px solid var(--toast-border);
+  color: var(--toast-text);
   padding: 8px 12px;
   border-radius: 9px;
   font-size: 12px;
   display: flex;
   align-items: center;
   gap: 10px;
-  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
+  box-shadow: var(--shadow-card);
 }
 
 .toast.err {
-  background: rgba(69, 10, 10, 0.96);
-  border-color: #ef4444;
-  color: #fecaca;
+  background: var(--toast-err-bg);
+  border-color: var(--toast-err-border);
+  color: var(--toast-err-text);
 }
 
 .toast-close {
