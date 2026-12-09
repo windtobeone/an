@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import DeviceDock from './DeviceDock.vue'
 import { MSEDecoderAdapter } from '../decoders/mse'
 import { canUseWebCodecs, type DecoderKind, type VideoDecoderAdapter } from '../decoders/types'
 import { WebCodecsDecoderAdapter } from '../decoders/webcodecs'
@@ -7,11 +8,13 @@ import type { WSClientMessage } from '../types/protocol'
 import { isPasteShortcut, mapKeyboardEvent, normalizePointerPosition } from '../utils/inputMapper'
 
 const props = defineProps<{
+  serial: string
   width: number
   height: number
   preferredDecoder: 'auto' | DecoderKind
   streamState: string
   statusMessage: string
+  isReconnecting: boolean
 }>()
 
 const emit = defineEmits<{
@@ -19,6 +22,7 @@ const emit = defineEmits<{
   (e: 'decoder-change', kind: DecoderKind): void
   (e: 'fps-update', fps: number): void
   (e: 'file-drop', file: File): void
+  (e: 'start-stream'): void
 }>()
 
 const stageWrapRef = ref<HTMLElement | null>(null)
@@ -415,11 +419,25 @@ defineExpose({ feedVideoPacket })
       <div v-if="streamState !== 'streaming'" class="stage-overlay">
         <div class="overlay-badge">
           <span class="pulse-dot" :class="streamState"></span>
-          <span>{{ statusMessage || '选择设备并点击连接开始投屏' }}</span>
+          <span>{{ statusMessage || '选择设备并开始投屏' }}</span>
         </div>
+        <button
+          v-if="serial && !isReconnecting && (streamState === 'idle' || streamState === 'stopped' || streamState === 'error')"
+          class="overlay-start-btn"
+          @pointerdown.stop
+          @click.stop="emit('start-stream')"
+        >
+          ▶ 立即开始投屏
+        </button>
         <p v-if="decoderError" class="overlay-error">解码器提示: {{ decoderError }}</p>
       </div>
     </div>
+
+    <DeviceDock
+      :serial="serial"
+      :connected="streamState === 'streaming'"
+      @control="emit('control', $event)"
+    />
 
     <div v-if="isDraggingFile" class="drop-overlay">
       <div class="drop-card">释放文件：`.apk` 自动安装，其他文件推送至 `/sdcard/Download/`</div>
@@ -431,10 +449,13 @@ defineExpose({ feedVideoPacket })
 .stage-wrapper {
   position: relative;
   flex: 1;
+  min-width: 0;
   min-height: 0;
+  overflow: hidden;
   display: flex;
   align-items: center;
   justify-content: center;
+  gap: 12px;
   outline: none;
   padding: 12px;
 }
@@ -506,6 +527,23 @@ defineExpose({ feedVideoPacket })
   border: 1px solid #334155;
   color: #e2e8f0;
   font-size: 13px;
+}
+
+.overlay-start-btn {
+  pointer-events: auto;
+  padding: 9px 18px;
+  border-radius: 9px;
+  background: #16a34a;
+  border: 1px solid #22c55e;
+  color: #fff;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: 0 8px 20px rgba(22, 163, 74, 0.35);
+}
+
+.overlay-start-btn:hover {
+  background: #15803d;
 }
 
 .pulse-dot {

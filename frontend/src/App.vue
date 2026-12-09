@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import DeviceToolbar from './components/DeviceToolbar.vue'
 import LogcatPanel from './components/LogcatPanel.vue'
 import StreamStage from './components/StreamStage.vue'
@@ -30,6 +30,7 @@ const deviceClipboard = ref('')
 const autoSyncClipboard = ref(window.isSecureContext)
 const uploading = ref(false)
 const showLogcat = ref(false)
+const showSettings = ref(false)
 
 const streamState = ref<'idle' | 'connecting' | 'streaming' | 'stopped' | 'error'>('idle')
 const statusMessage = ref('请选择设备并开始投屏')
@@ -41,13 +42,28 @@ const autoReconnect = ref(true)
 const isReconnecting = ref(false)
 
 const stageRef = ref<InstanceType<typeof StreamStage> | null>(null)
+const settingsWrapRef = ref<HTMLElement | null>(null)
 let ws: WebSocket | null = null
 let manualStop = false
 let reconnectAttempts = 0
 let reconnectTimer: number | null = null
+let noticeTimer: number | null = null
 
 const isStreaming = computed(() => streamState.value === 'streaming' || streamState.value === 'connecting')
 const selectedDevice = computed(() => devices.value.find((d) => d.serial === selectedSerial.value) ?? null)
+
+watch(notice, (val) => {
+  if (noticeTimer !== null) {
+    clearTimeout(noticeTimer)
+    noticeTimer = null
+  }
+  if (val) {
+    noticeTimer = window.setTimeout(() => {
+      notice.value = ''
+      noticeTimer = null
+    }, 3500)
+  }
+})
 
 async function fetchHealth() {
   try {
@@ -330,11 +346,24 @@ async function handleFileUpload(file: File) {
   }
 }
 
+function onDocumentClick(e: MouseEvent) {
+  if (!showSettings.value) return
+  const target = e.target as Node | null
+  if (settingsWrapRef.value && target && !settingsWrapRef.value.contains(target)) {
+    showSettings.value = false
+  }
+}
+
 onMounted(async () => {
+  document.addEventListener('click', onDocumentClick)
   await Promise.all([fetchHealth(), refreshDevices()])
 })
 
 onBeforeUnmount(() => {
+  document.removeEventListener('click', onDocumentClick)
+  if (noticeTimer !== null) {
+    clearTimeout(noticeTimer)
+  }
   stopStream()
 })
 </script>
@@ -343,7 +372,7 @@ onBeforeUnmount(() => {
   <div class="app-shell">
     <header class="topbar">
       <div class="brand">
-        <span class="brand-dot"></span>
+        <span class="brand-dot" :class="{ active: streamState === 'streaming' }"></span>
         <h1>Android Web Debugger</h1>
         <span v-if="health" class="badge">scrcpy {{ health.scrcpyVersion }}</span>
         <span class="badge" :class="activeDecoder">{{ activeDecoder.toUpperCase() }}</span>
@@ -351,7 +380,7 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="controls-row">
-        <select v-model="selectedSerial" class="select-input">
+        <select v-model="selectedSerial" class="select-input" title="选择 Android 设备">
           <option value="" disabled>选择 Android 设备</option>
           <option v-for="d in devices" :key="d.serial" :value="d.serial">
             {{ d.model || d.serial }} ({{ d.serial }}) [{{ d.state }}]
@@ -359,58 +388,89 @@ onBeforeUnmount(() => {
         </select>
         <button @click="refreshDevices">刷新</button>
 
-        <button
-          v-if="selectedDevice && selectedDevice.transport === 'usb' && selectedDevice.state === 'device'"
-          @click="enableTCPIP"
-          title="将 USB 设备切换为无线 5555 调试"
-        >
-          开启无线5555
-        </button>
+        <div ref="settingsWrapRef" class="settings-wrap">
+          <button
+            :class="{ 'btn-active': showSettings }"
+            @click.stop="showSettings = !showSettings"
+            title="无线 ADB 与画面参数设置"
+          >
+            ⚙ 连接与画质 ({{ maxSize }}p)
+          </button>
 
-        <div class="inline-group">
-          <input
-            v-model="wirelessAddr"
-            class="text-input"
-            placeholder="无线ADB IP:5555"
-            @keydown.enter="connectWireless"
-          />
-          <button @click="connectWireless">连接</button>
+          <div v-if="showSettings" class="settings-popover" @click.stop>
+            <div class="popover-section">
+              <div class="popover-title">无线 ADB 连接</div>
+              <div class="inline-group">
+                <input
+                  v-model="wirelessAddr"
+                  class="text-input"
+                  placeholder="192.168.x.x:5555"
+                  @keydown.enter="connectWireless"
+                />
+                <button @click="connectWireless">连接</button>
+              </div>
+              <button
+                v-if="selectedDevice && selectedDevice.transport === 'usb' && selectedDevice.state === 'device'"
+                class="full-btn"
+                @click="enableTCPIP"
+              >
+                将当前 USB 设备切为无线 5555
+              </button>
+            </div>
+
+            <div class="popover-section">
+              <div class="popover-title">视频流与解码设置</div>
+              <div class="grid-2">
+                <label class="field">
+                  <span>分辨率上限</span>
+                  <select v-model.number="maxSize" @change="applyStreamConfig">
+                    <option :value="720">720p</option>
+                    <option :value="1080">1080p</option>
+                    <option :value="1440">1440p</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>视频码率</span>
+                  <select v-model.number="bitRate" @change="applyStreamConfig">
+                    <option :value="2000000">2 Mbps</option>
+                    <option :value="4000000">4 Mbps</option>
+                    <option :value="8000000">8 Mbps</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>最大帧率</span>
+                  <select v-model.number="maxFps" @change="applyStreamConfig">
+                    <option :value="30">30 FPS</option>
+                    <option :value="60">60 FPS</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>视频解码器</span>
+                  <select v-model="preferredDecoder">
+                    <option value="auto">自动解码</option>
+                    <option value="webcodecs" :disabled="!webCodecsSupported">
+                      {{ webCodecsSupported ? 'WebCodecs' : 'WebCodecs (需HTTPS)' }}
+                    </option>
+                    <option value="mse">MSE (HTTP)</option>
+                  </select>
+                </label>
+              </div>
+              <label class="reconnect-toggle">
+                <input v-model="autoReconnect" type="checkbox" />
+                <span>USB 插拔或断线后自动重连</span>
+              </label>
+            </div>
+          </div>
         </div>
-
-        <select v-model.number="maxSize" class="select-sm" @change="applyStreamConfig" title="长边分辨率上限">
-          <option :value="720">720p</option>
-          <option :value="1080">1080p</option>
-          <option :value="1440">1440p</option>
-        </select>
-        <select v-model.number="bitRate" class="select-sm" @change="applyStreamConfig" title="视频码率">
-          <option :value="2000000">2 Mbps</option>
-          <option :value="4000000">4 Mbps</option>
-          <option :value="8000000">8 Mbps</option>
-        </select>
-        <select v-model.number="maxFps" class="select-sm" @change="applyStreamConfig" title="最大帧率">
-          <option :value="30">30 FPS</option>
-          <option :value="60">60 FPS</option>
-        </select>
-        <select v-model="preferredDecoder" class="select-sm" title="视频解码器">
-          <option value="auto">自动解码</option>
-          <option value="webcodecs" :disabled="!webCodecsSupported">
-            {{ webCodecsSupported ? 'WebCodecs' : 'WebCodecs (需HTTPS)' }}
-          </option>
-          <option value="mse">MSE (HTTP)</option>
-        </select>
 
         <button
           :disabled="!selectedSerial"
+          :class="{ 'btn-active': showLogcat }"
           @click="showLogcat = !showLogcat"
           title="展开/收起实时 Logcat 面板"
         >
           {{ showLogcat ? '收起 Logcat' : '实时 Logcat' }}
         </button>
-
-        <label class="reconnect-toggle" title="USB 插拔或断线后自动轮询重连">
-          <input v-model="autoReconnect" type="checkbox" />
-          <span>断线重连</span>
-        </label>
 
         <button
           v-if="!isStreaming && !isReconnecting"
@@ -426,24 +486,27 @@ onBeforeUnmount(() => {
       </div>
     </header>
 
-    <div v-if="errorMsg || notice" class="banner" :class="{ err: !!errorMsg }">
+    <div v-if="errorMsg || notice" class="toast" :class="{ err: !!errorMsg }">
       <span>{{ errorMsg || notice }}</span>
-      <button class="banner-close" @click="errorMsg = ''; notice = ''">×</button>
+      <button class="toast-close" @click="errorMsg = ''; notice = ''">×</button>
     </div>
 
     <div class="main-column">
       <main class="workspace">
         <StreamStage
           ref="stageRef"
+          :serial="selectedSerial"
           :width="width"
           :height="height"
           :preferred-decoder="preferredDecoder"
           :stream-state="streamState"
           :status-message="statusMessage"
+          :is-reconnecting="isReconnecting"
           @control="sendControl"
           @decoder-change="activeDecoder = $event"
           @fps-update="fps = $event"
           @file-drop="handleFileUpload"
+          @start-stream="startStream"
         />
         <DeviceToolbar
           :serial="selectedSerial"
@@ -465,6 +528,8 @@ onBeforeUnmount(() => {
 <style scoped>
 .app-shell {
   height: 100vh;
+  width: 100%;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   background: #0b1120;
@@ -474,32 +539,40 @@ onBeforeUnmount(() => {
 .topbar {
   background: #111827;
   border-bottom: 1px solid #1f2937;
-  padding: 10px 16px;
+  padding: 8px 16px;
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  flex-shrink: 0;
+  z-index: 30;
 }
 
 .brand {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
 }
 
 .brand-dot {
-  width: 10px;
-  height: 10px;
+  width: 9px;
+  height: 9px;
   border-radius: 50%;
+  background: #64748b;
+  flex-shrink: 0;
+}
+
+.brand-dot.active {
   background: #22c55e;
   box-shadow: 0 0 8px #22c55e;
 }
 
 .brand h1 {
   margin: 0;
-  font-size: 15px;
+  font-size: 14.5px;
   font-weight: 600;
+  white-space: nowrap;
 }
 
 .badge {
@@ -509,6 +582,7 @@ onBeforeUnmount(() => {
   background: #1e293b;
   border: 1px solid #334155;
   color: #94a3b8;
+  white-space: nowrap;
 }
 
 .badge.webcodecs {
@@ -523,21 +597,20 @@ onBeforeUnmount(() => {
 
 .controls-row {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+  flex-shrink: 0;
 }
 
-.inline-group {
-  display: flex;
-  align-items: center;
-  gap: 4px;
+.select-input {
+  max-width: 240px;
+  text-overflow: ellipsis;
 }
 
 .select-input,
-.select-sm,
 .text-input,
-button {
+button,
+select {
   background: #1e293b;
   color: #e2e8f0;
   border: 1px solid #334155;
@@ -547,11 +620,13 @@ button {
 }
 
 .text-input {
-  width: 138px;
+  flex: 1;
+  min-width: 0;
 }
 
 button {
   cursor: pointer;
+  white-space: nowrap;
 }
 
 button:hover:not(:disabled) {
@@ -561,6 +636,12 @@ button:hover:not(:disabled) {
 button:disabled {
   opacity: 0.45;
   cursor: not-allowed;
+}
+
+.btn-active {
+  background: #1d4ed8;
+  border-color: #3b82f6;
+  color: #fff;
 }
 
 .btn-start {
@@ -581,40 +662,106 @@ button:disabled {
   font-weight: 600;
 }
 
+.settings-wrap {
+  position: relative;
+}
+
+.settings-popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  width: 310px;
+  background: #0f172a;
+  border: 1px solid #334155;
+  border-radius: 12px;
+  padding: 14px;
+  box-shadow: 0 18px 45px rgba(0, 0, 0, 0.55);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  z-index: 60;
+}
+
+.popover-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.popover-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #94a3b8;
+}
+
+.inline-group {
+  display: flex;
+  gap: 6px;
+}
+
+.full-btn {
+  width: 100%;
+}
+
+.grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 8px;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  color: #94a3b8;
+}
+
 .reconnect-toggle {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
   font-size: 12px;
   color: #cbd5e1;
   cursor: pointer;
 }
 
-.banner {
-  background: #172554;
-  color: #bfdbfe;
-  padding: 6px 16px;
+.toast {
+  position: fixed;
+  top: 56px;
+  right: 20px;
+  z-index: 70;
+  max-width: 440px;
+  background: rgba(23, 37, 84, 0.96);
+  border: 1px solid #3b82f6;
+  color: #dbeafe;
+  padding: 8px 12px;
+  border-radius: 9px;
   font-size: 12px;
   display: flex;
-  justify-content: space-between;
   align-items: center;
+  gap: 10px;
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
 }
 
-.banner.err {
-  background: #450a0a;
+.toast.err {
+  background: rgba(69, 10, 10, 0.96);
+  border-color: #ef4444;
   color: #fecaca;
 }
 
-.banner-close {
+.toast-close {
   background: transparent;
   border: none;
   color: inherit;
   font-size: 16px;
-  padding: 0 4px;
+  padding: 0 2px;
+  line-height: 1;
 }
 
 .main-column {
   flex: 1;
+  min-width: 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
@@ -622,8 +769,8 @@ button:disabled {
 
 .workspace {
   flex: 1;
+  min-width: 0;
   min-height: 0;
   display: flex;
 }
 </style>
-

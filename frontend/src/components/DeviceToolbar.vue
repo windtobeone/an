@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { ref } from 'vue'
-import type { DeviceActionName, WSClientMessage } from '../types/protocol'
+import type { WSClientMessage } from '../types/protocol'
 
-const props = defineProps<{
+defineProps<{
   serial: string
   connected: boolean
   deviceClipboard: string
@@ -18,31 +18,14 @@ const emit = defineEmits<{
 }>()
 
 const textInput = ref('')
-const screenOff = ref(false)
+const showHelp = ref(false)
 const fileInputRef = ref<HTMLInputElement | null>(null)
-
-function sendAction(name: DeviceActionName) {
-  emit('control', { type: 'action', name })
-}
-
-function toggleScreenPower() {
-  screenOff.value = !screenOff.value
-  sendAction(screenOff.value ? 'screen_off' : 'screen_on')
-}
 
 function sendTextOrChinese() {
   const val = textInput.value
   if (!val) return
   emit('control', { type: 'text', text: val })
   textInput.value = ''
-}
-
-function downloadScreenshot() {
-  if (!props.serial) return
-  const link = document.createElement('a')
-  link.href = `/api/devices/${encodeURIComponent(props.serial)}/screenshot?t=${Date.now()}`
-  link.download = `screenshot-${props.serial}.png`
-  link.click()
 }
 
 function triggerFilePicker() {
@@ -62,37 +45,16 @@ function onFileChange(e: Event) {
 <template>
   <aside class="toolbar">
     <div class="panel-group">
-      <div class="group-title">系统导航</div>
-      <div class="btn-grid">
-        <button :disabled="!connected" @click="sendAction('back')" title="返回 (也可鼠标右键)">返回</button>
-        <button :disabled="!connected" @click="sendAction('home')">桌面</button>
-        <button :disabled="!connected" @click="sendAction('recents')">多任务</button>
-        <button :disabled="!connected" @click="sendAction('power')">电源键</button>
-        <button :disabled="!connected" @click="sendAction('volume_up')">音量 +</button>
-        <button :disabled="!connected" @click="sendAction('volume_down')">音量 -</button>
-        <button :disabled="!connected" @click="sendAction('rotate')">旋转屏幕</button>
-        <button :disabled="!connected" @click="toggleScreenPower">
-          {{ screenOff ? '点亮手机屏' : '熄屏省电' }}
-        </button>
-        <button :disabled="!connected" @click="sendAction('expand_notifications')">下拉通知</button>
-        <button :disabled="!connected" @click="sendAction('collapse_panels')">收起通知</button>
-        <button :disabled="!serial" @click="downloadScreenshot">ADB 截屏</button>
-        <button :disabled="!connected" @click="sendAction('reset_video')">刷新关键帧</button>
-      </div>
-    </div>
-
-    <div class="panel-group">
       <div class="group-title">APK 安装与文件推送</div>
       <input ref="fileInputRef" type="file" class="hidden-input" @change="onFileChange" />
       <button class="secondary-btn" :disabled="!serial || uploading" @click="triggerFilePicker">
         {{ uploading ? '传输中...' : '选择 APK 安装 / 推送文件' }}
       </button>
-      <p class="hint">也可直接将 `.apk` 或普通文件拖入左侧投屏区域，自动安装或推送至 `/sdcard/Download/`。</p>
+      <p class="hint">也可直接将 `.apk` 或普通文件拖入左侧投屏区域（推送至 `/sdcard/Download/`）。</p>
     </div>
 
     <div class="panel-group">
       <div class="group-title">中文 / 文本发送</div>
-      <p class="hint">支持直接发送中文或长文本（通过剪贴板粘贴上屏），也可在投屏画面聚焦后按 Ctrl+V。</p>
       <textarea
         v-model="textInput"
         class="text-box"
@@ -118,7 +80,7 @@ function onFileChange(e: Event) {
       <textarea
         :value="deviceClipboard"
         class="text-box readonly"
-        rows="2"
+        rows="3"
         readonly
         placeholder="在手机上复制文本后将同步显示在这里..."
       ></textarea>
@@ -127,10 +89,12 @@ function onFileChange(e: Event) {
       </button>
     </div>
 
-    <div class="panel-group tips">
-      <div class="group-title">操作提示</div>
-      <ul>
-        <li>左键点击 / 按住拖拽：触控点击与滑动</li>
+    <div class="toolbar-footer">
+      <button class="help-btn" @click="showHelp = !showHelp">
+        {{ showHelp ? '收起快捷键说明' : '? 操作与快捷键说明' }}
+      </button>
+      <ul v-if="showHelp" class="help-list">
+        <li>左键点击 / 拖拽：触控点击与滑动</li>
         <li>Ctrl/Alt + 拖拽 或 Ctrl + 滚轮：双指捏合缩放</li>
         <li>鼠标滚轮：页面上下 / 左右滚动</li>
         <li>鼠标右键：快捷返回（Back）</li>
@@ -142,11 +106,11 @@ function onFileChange(e: Event) {
 
 <style scoped>
 .toolbar {
-  width: 290px;
+  width: 280px;
   flex-shrink: 0;
   background: #111827;
   border-left: 1px solid #1f2937;
-  padding: 16px;
+  padding: 14px;
   display: flex;
   flex-direction: column;
   gap: 16px;
@@ -162,15 +126,8 @@ function onFileChange(e: Event) {
 .group-title {
   font-size: 12px;
   font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
+  letter-spacing: 0.04em;
   color: #94a3b8;
-}
-
-.btn-grid {
-  display: grid;
-  grid-template-columns: repeat(2, 1fr);
-  gap: 8px;
 }
 
 .hidden-input {
@@ -183,7 +140,7 @@ button {
   border: 1px solid #334155;
   border-radius: 8px;
   padding: 8px 10px;
-  font-size: 13px;
+  font-size: 12.5px;
   cursor: pointer;
   transition: background 0.15s, border-color 0.15s;
 }
@@ -222,13 +179,12 @@ button:disabled {
 
 .text-box {
   width: 100%;
-  box-sizing: border-box;
   background: #0b1120;
   color: #f1f5f9;
   border: 1px solid #334155;
   border-radius: 8px;
   padding: 8px 10px;
-  font-size: 13px;
+  font-size: 12.5px;
   resize: vertical;
   font-family: inherit;
 }
@@ -248,15 +204,32 @@ button:disabled {
 
 .hint {
   margin: 0;
-  font-size: 12px;
+  font-size: 11.5px;
   color: #94a3b8;
   line-height: 1.45;
 }
 
-.tips ul {
+.toolbar-footer {
+  margin-top: auto;
+  padding-top: 8px;
+  border-top: 1px solid #1f2937;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.help-btn {
+  background: transparent;
+  border-color: #1f2937;
+  color: #94a3b8;
+  font-size: 12px;
+  padding: 6px 8px;
+}
+
+.help-list {
   margin: 0;
   padding-left: 16px;
-  font-size: 12px;
+  font-size: 11.5px;
   color: #94a3b8;
   line-height: 1.6;
 }
