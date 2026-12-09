@@ -81,7 +81,7 @@ function downloadScreenshot() {
       <svg viewBox="0 0 24 24"><path d="M4 7h3l2-2h6l2 2h3v12H4V7zm8 3a3.5 3.5 0 100 7 3.5 3.5 0 000-7z" /></svg>
     </button>
     <button :disabled="!connected" title="刷新关键帧 (IDR)" @click="sendAction('reset_video')">
-      <svg viewBox="0 0 24 24"><path d="M4 12a8 8 0 0114-5.3L20 9M20 4v5h-5M20 12a8 8 0 01-14 5.3L4 15m0 5v-5h5" /></svg>
+      <svg viewBox="0 0 24 24"><path d="M13 2L4 14h7l-1 8 9-12h-7l1-8z" /></svg>
     </button>
   </div>
 </template>
@@ -91,11 +91,11 @@ function downloadScreenshot() {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 4px;
-  padding: 8px 6px;
+  gap: 5px;
+  padding: 10px 8px;
   background: var(--bg-dock);
   border: 1px solid var(--border-subtle);
-  border-radius: 14px;
+  border-radius: 16px;
   box-shadow: var(--shadow-card);
   flex-shrink: 0;
   max-height: 100%;
@@ -103,24 +103,28 @@ function downloadScreenshot() {
 }
 
 button {
-  width: 34px;
-  height: 30px;
+  width: 42px;
+  height: 38px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   padding: 0;
   background: var(--bg-btn);
-  color: var(--text-secondary);
+  color: var(--text-primary);
   border: 1px solid var(--border-strong);
-  border-radius: 8px;
+  border-radius: 10px;
   cursor: pointer;
-  transition: background 0.15s, border-color 0.15s, color 0.15s;
+  transition: background 0.15s, border-color 0.15s, color 0.15s, transform 0.1s;
 }
 
 button:hover:not(:disabled) {
   background: var(--bg-btn-hover);
   border-color: #3b82f6;
-  color: var(--text-primary);
+  color: #2563eb;
+}
+
+button:active:not(:disabled) {
+  transform: scale(0.95);
 }
 
 button.active {
@@ -130,24 +134,25 @@ button.active {
 }
 
 button:disabled {
-  opacity: 0.4;
+  opacity: 0.52;
+  color: var(--text-muted);
   cursor: not-allowed;
 }
 
 svg {
-  width: 16px;
-  height: 16px;
+  width: 19px;
+  height: 19px;
   fill: none;
   stroke: currentColor;
-  stroke-width: 2;
+  stroke-width: 2.1;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
 
 .divider {
-  width: 20px;
+  width: 24px;
   height: 1px;
-  background: var(--border-subtle);
+  background: var(--border-strong);
   margin: 2px 0;
 }
 </style>
