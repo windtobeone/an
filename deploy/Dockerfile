@@ -22,8 +22,8 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldfl
 FROM alpine:3.20
 RUN apk add --no-cache android-tools ca-certificates curl tzdata && \
     adduser -D -u 1000 -G root debugger && \
-    mkdir -p /app /home/debugger/.android && \
-    chmod 700 /home/debugger/.android
+    mkdir -p /app /home/debugger/.android /home/debugger/data && \
+    chmod 700 /home/debugger/.android /home/debugger/data
 
 ARG SCRCPY_VERSION=v5.0.1
 ARG SCRCPY_SHA256=764eb6f79811d5211fe9df341120882ba9994c7a61b897d7bf3fb662e53bc536
@@ -38,6 +38,7 @@ RUN chown -R 1000:0 /app /home/debugger && \
 
 ENV HOME=/home/debugger \
     ANDROID_USER_HOME=/home/debugger/.android \
+    DATA_DIR=/home/debugger/data \
     PORT=8080 \
     SCRCPY_SERVER_PATH=/app/scrcpy-server.jar
 

@@ -5,19 +5,21 @@
 详细架构与 API 契约请参阅：[docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)。  
 生产机零源码部署手册（Docker / 宿主机双模式 + GitHub Actions 发版）请参阅：[docs/DEPLOYMENT.md](./docs/DEPLOYMENT.md)。
 
-## 生产机一键部署（零 Git 拉取，支持 amd64 / arm64）
+## 生产机一键部署（零 Git 拉取，支持内网直连 + VPS FRP 穿透，amd64 / arm64）
 
 ```bash
-# 模式 A：Docker 全栈一键部署（推荐，内置 Caddy 自签 HTTPS + ADB）
+# 模式 A：内网 Docker 一键部署（内置 :18443 自签 HTTPS，不传 FRP 参数则纯内网运行）
 curl -fsSL https://github.com/windtobeone/an/releases/latest/download/install.sh \
-  | sudo bash -s -- --mode docker
+  | sudo FRP_SERVER=adb.example.com FRP_PORT=7000 FRP_TOKEN="你的frpToken" FRP_REMOTE_PORT=18081 \
+    bash -s -- --mode docker
 
-# 模式 B：宿主机原生 systemd 一键部署（默认仅监听 127.0.0.1:8080，配合 Caddy/Nginx/Tailscale Serve）
+# 模式 B：内网宿主机 systemd 一键部署（单文件二进制，可选同机托管 frpc）
 curl -fsSL https://github.com/windtobeone/an/releases/latest/download/install.sh \
-  | sudo bash -s -- --mode host
+  | sudo FRP_SERVER=adb.example.com FRP_PORT=7000 FRP_TOKEN="你的frpToken" FRP_REMOTE_PORT=18081 \
+    bash -s -- --mode host
 ```
 
-> 离线包安装、国内网络代理前缀、反代配置片段与升级回滚步骤详见 [docs/DEPLOYMENT.md](./docs/DEPLOYMENT.md)。
+> VPS 端模板（纯净 Caddy / 宿主机 Nginx 共存 + Fail2ban）、离线包安装、纯回环监听配置与排障详见 [docs/DEPLOYMENT.md](./docs/DEPLOYMENT.md)。
 
 ## 本地开发 / 源码构建（Docker Compose）
 

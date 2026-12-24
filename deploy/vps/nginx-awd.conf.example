@@ -1,0 +1,107 @@
+# 复制为 /etc/nginx/sites-available/android-web-debugger 并软链至 sites-enabled/
+#
+# 1. 如全局尚未定义 $connection_upgrade，请在 /etc/nginx/conf.d/websocket.conf 添加：
+#    map $http_upgrade $connection_upgrade {
+#        default upgrade;
+#        ''      close;
+#    }
+#
+# 2. 登录防爆破网关限流区：请在 /etc/nginx/conf.d/awd_limits.conf 添加：
+#    limit_req_zone $binary_remote_addr zone=awd_login:10m rate=10r/m;
+
+# HTTP 80：ACME 验证 + 强制 301 跳转 HTTPS
+server {
+    # 单网卡写 listen 80; 多网卡/多 IP 按需绑定对应网卡内网 IP（如 listen 10.0.1.146:80;）
+    listen 80;
+    server_name adb.example.com;
+
+    location /.well-known/acme-challenge/ {
+        root /var/www/html;
+        try_files $uri =404;
+    }
+
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+# HTTPS 443：TLS 终结 + 大 APK 上传 + 网关防扫描/限流 + WebSocket 低延迟投屏反代
+server {
+    # 单网卡写 listen 443 ssl http2; 多网卡按需绑定对应网卡内网 IP（如 listen 10.0.1.146:443 ssl http2;）
+    listen 443 ssl http2;
+    server_name adb.example.com;
+
+    ssl_certificate     /path/to/fullchain.pem;
+    ssl_certificate_key /path/to/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_ciphers HIGH:!aNULL:!MD5;
+
+    # 支持拖拽安装最大 512MB APK / 推送文件
+    client_max_body_size 512m;
+
+    gzip on;
+    gzip_types text/plain text/css application/json application/javascript text/xml application/xml text/javascript;
+
+    # 注意：Go 后端已输出精确的 CSP（含 media-src 'self' blob:），此处仅补充 HSTS，避免重复覆盖 CSP
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+
+    access_log /var/log/nginx/awd_access.log;
+    error_log  /var/log/nginx/awd_error.log;
+
+    # 阻断内部接口与常见漏洞扫描（返回 444 供 Fail2ban awd-scan 精准识别封禁）
+    location ^~ /internal {
+        return 444;
+    }
+    location ~ /\.(?!well-known/) {
+        return 444;
+    }
+    location ~* \.(?:php|asp|aspx|jsp|cgi|pl|env|ini|bak|sql|swp)$ {
+        return 444;
+    }
+    location ~* ^/(?:wp-admin|wp-login|wp-content|wp-includes|xmlrpc\.php|phpmyadmin|pma|adminer|actuator|cgi-bin|vendor/phpunit|HNAP1|boaform) {
+        return 444;
+    }
+
+    # 登录端点网关层限流（rate=10r/m + burst=5 nodelay）
+    location = /api/auth/login {
+        limit_req zone=awd_login burst=5 nodelay;
+        limit_req_status 429;
+        error_page 429 =429 @awd_rate_limited;
+
+        proxy_pass http://127.0.0.1:18081;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_redirect http:// https://;
+    }
+
+    location @awd_rate_limited {
+        default_type application/json;
+        return 429 '{"error":"too many login requests, please retry later"}';
+    }
+
+    location / {
+        proxy_pass http://127.0.0.1:18081;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_redirect http:// https://;
+
+        # 关闭响应与请求缓冲，保证低延迟 H.264 视频流和大文件流式上传
+        proxy_buffering off;
+        proxy_request_buffering off;
+
+        # 保障投屏与 Logcat WebSocket 长连接不被 Nginx 60s 默认超时断开
+        proxy_read_timeout 86400s;
+        proxy_send_timeout 86400s;
+    }
+}
+

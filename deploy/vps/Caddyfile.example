@@ -1,0 +1,29 @@
+# 复制为 Caddyfile 并替换首行为你的 VPS 已解析域名
+# 注意：Go 后端已输出精确的 CSP（含 media-src 'self' blob: 支持 MSE 与截图导出），此处仅补充 HSTS。
+adb.example.com {
+	encode gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+	}
+
+	@blocked {
+		path /internal /internal/*
+	}
+	handle @blocked {
+		respond 404
+	}
+
+	@scanner_probes {
+		path_regexp ^/(\..*|.*\.(php|asp|aspx|jsp|cgi|pl|env|ini|bak|sql|swp)$|(wp-admin|wp-login|wp-content|wp-includes|xmlrpc\.php|phpmyadmin|pma|adminer|actuator|cgi-bin|vendor/phpunit)(/|$))
+	}
+	abort @scanner_probes
+
+	reverse_proxy frps:18081 {
+		flush_interval -1
+		header_up Host {host}
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+	}
+}
+

@@ -1,0 +1,10 @@
+# 复制为 frps.toml 并修改与内网 frpc 一致的强随机 Token（openssl rand -hex 24）
+bindPort = 7000
+
+auth.method = "token"
+auth.token = "CHANGE_ME_TO_SAME_FRP_TOKEN_AS_INTRANET"
+
+# 强制要求客户端使用 TLS 加密接入
+transport.tls.force = true
+transport.maxPoolCount = 10
+

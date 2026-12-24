@@ -3,6 +3,8 @@ services:
     image: ${AWD_IMAGE:-ghcr.io/windtobeone/an}:${AWD_VERSION:-latest}
     container_name: android-web-debugger
     restart: unless-stopped
+    # 使用 host 网络模式共享内网路由与 DNS（避免 Docker 默认网段冲突，且 frpc 直接访问 127.0.0.1）
+    network_mode: host
     user: "1000:0"
     cap_drop:
       - ALL
@@ -10,26 +12,22 @@ services:
       - no-new-privileges:true
     device_cgroup_rules:
       - "c 189:* rmw"
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
+    env_file:
+      - .env
     environment:
-      - PORT=8080
-      - AUTH_TOKEN
-      - ALLOW_UNAUTHENTICATED
-      - ALLOWED_ORIGINS
-      - TLS_ALLOWED_HOSTS
-      - TRUSTED_PROXY_CIDRS
-      - ADB_CONNECT_ALLOW_CIDRS
-      - ADB_SERVER_SOCKET
-      - ADB_CONNECT_ADDR
+      - LISTEN_ADDR=${LISTEN_ADDR:-127.0.0.1:18081}
+      - TLS_LISTEN_ADDR=${TLS_LISTEN_ADDR-0.0.0.0:18443}
+      - AUTO_SELF_SIGNED_TLS=${AUTO_SELF_SIGNED_TLS:-true}
+      - DATA_DIR=/home/debugger/data
       - DEFAULT_MAX_SIZE=${DEFAULT_MAX_SIZE:-1080}
       - DEFAULT_BIT_RATE=${DEFAULT_BIT_RATE:-4000000}
       - DEFAULT_MAX_FPS=${DEFAULT_MAX_FPS:-60}
     volumes:
       - adb_keys:/home/debugger/.android
+      - awd_data:/home/debugger/data
       - /dev/bus/usb:/dev/bus/usb
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/api/health"]
+      test: ["CMD-SHELL", "P=\"$${LISTEN_ADDR##*:}\"; curl -fsS \"http://127.0.0.1:$${P:-18081}/api/health\""]
       interval: 15s
       timeout: 5s
       retries: 3
@@ -40,24 +38,22 @@ services:
         max-size: "10m"
         max-file: "3"
 
-  caddy:
-    image: caddy:2-alpine
-    container_name: android-web-caddy
+  frpc:
+    image: fatedier/frpc:v0.61.1
+    container_name: android-web-frpc
+    profiles: ["frp"]
     restart: unless-stopped
-    depends_on:
-      debugger:
-        condition: service_healthy
+    network_mode: host
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
-    ports:
-      - "${HTTP_PORT:-18080}:8080"
-      - "${HTTPS_PORT:-18443}:8443"
+    depends_on:
+      debugger:
+        condition: service_healthy
     volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - caddy_data:/data
-      - caddy_config:/config
+      - ./frpc.toml:/etc/frp/frpc.toml:ro
+    command: ["-c", "/etc/frp/frpc.toml"]
     logging:
       driver: "json-file"
       options:
@@ -66,6 +62,4 @@ services:
 
 volumes:
   adb_keys:
-  caddy_data:
-  caddy_config:
-
+  awd_data:

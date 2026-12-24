@@ -1,0 +1,23 @@
+# 宿主机已有 Nginx（80/443 已占用）或多网卡策略路由 VPS 的推荐编排：
+# 仅运行 frps 容器，通过 host 网络模式由 frps.toml 的 bindAddr / proxyBindAddr 精确控制监听地址，
+# 避免 Docker bridge NAT 在双网卡策略路由下回包路径错位，同时确保 18081 仅限本机回环访问。
+# 注：如果本 VPS 已经在跑 /root/pr 的 frps (TCP 7000)，则无需启动此编排，直接复用现有 frps 即可。
+services:
+  frps:
+    image: fatedier/frps:v0.61.1
+    container_name: awd-frps
+    restart: unless-stopped
+    network_mode: host
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - ./frps.toml:/etc/frp/frps.toml:ro
+    command: ["-c", "/etc/frp/frps.toml"]
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+

@@ -17,6 +17,12 @@ const (
 type Config struct {
 	Port                 string
 	ListenAddr           string
+	TLSListenAddr        string
+	AutoSelfSignedTLS    bool
+	TLSCertFile          string
+	TLSKeyFile           string
+	TLSExtraHosts        []string
+	DataDir              string
 	AuthToken            string
 	AllowUnauthenticated bool
 	AllowedOrigins       []string
@@ -37,6 +43,12 @@ func Load() Config {
 	return Config{
 		Port:                 getEnv("PORT", "8080"),
 		ListenAddr:           strings.TrimSpace(os.Getenv("LISTEN_ADDR")),
+		TLSListenAddr:        strings.TrimSpace(os.Getenv("TLS_LISTEN_ADDR")),
+		AutoSelfSignedTLS:    strings.EqualFold(strings.TrimSpace(os.Getenv("AUTO_SELF_SIGNED_TLS")), "true"),
+		TLSCertFile:          strings.TrimSpace(os.Getenv("TLS_CERT_FILE")),
+		TLSKeyFile:           strings.TrimSpace(os.Getenv("TLS_KEY_FILE")),
+		TLSExtraHosts:        splitCSV(os.Getenv("TLS_EXTRA_HOSTS")),
+		DataDir:              defaultDataDir(),
 		AuthToken:            strings.TrimSpace(os.Getenv("AUTH_TOKEN")),
 		AllowUnauthenticated: strings.EqualFold(strings.TrimSpace(os.Getenv("ALLOW_UNAUTHENTICATED")), "true"),
 		AllowedOrigins:       splitCSV(os.Getenv("ALLOWED_ORIGINS")),
@@ -67,6 +79,12 @@ func (c Config) EffectiveListenAddr() string {
 
 // Validate enforces fail-closed security configuration at startup.
 func (c Config) Validate() error {
+	if (c.TLSCertFile == "") != (c.TLSKeyFile == "") {
+		return errors.New("TLS_CERT_FILE and TLS_KEY_FILE must both be set")
+	}
+	if c.TLSListenAddr != "" && !c.AutoSelfSignedTLS && c.TLSCertFile == "" {
+		return errors.New("TLS_LISTEN_ADDR requires AUTO_SELF_SIGNED_TLS=true or TLS_CERT_FILE/TLS_KEY_FILE")
+	}
 	if c.AuthToken == "" {
 		if !c.AllowUnauthenticated {
 			return errors.New("AUTH_TOKEN is required (min 16 bytes); set AUTH_TOKEN or explicitly set ALLOW_UNAUTHENTICATED=true for isolated local dev")
@@ -77,6 +95,16 @@ func (c Config) Validate() error {
 		return errors.New("AUTH_TOKEN must be at least 16 bytes")
 	}
 	return nil
+}
+
+func defaultDataDir() string {
+	if v := strings.TrimSpace(os.Getenv("DATA_DIR")); v != "" {
+		return v
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, ".android-web-debugger")
+	}
+	return filepath.Join(os.TempDir(), "android-web-debugger")
 }
 
 func defaultScrcpyServerPath() string {

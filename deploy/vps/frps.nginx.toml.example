@@ -1,0 +1,18 @@
+# 宿主机 Nginx 共存模式（配合 docker-compose.nginx.yml）
+# 复制为 frps.toml 并修改与内网 frpc 一致的强随机 Token（openssl rand -hex 24）
+
+# 单网卡 VPS 设为 "0.0.0.0"；
+# 多网卡 / 多公网 IP 且配置了策略路由时，填域名对应的目标网卡内网 IP（如 "10.0.1.146"）
+bindAddr = "0.0.0.0"
+bindPort = 7000
+
+# 仅在本地回环暴露隧道映射端口（18081），防止公网直连绕过 Nginx TLS
+proxyBindAddr = "127.0.0.1"
+
+auth.method = "token"
+auth.token = "CHANGE_ME_TO_SAME_FRP_TOKEN_AS_INTRANET"
+
+# 强制要求客户端使用 TLS 加密接入
+transport.tls.force = true
+transport.maxPoolCount = 10
+

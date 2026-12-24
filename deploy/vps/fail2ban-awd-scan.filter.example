@@ -1,0 +1,6 @@
+# 复制为 /etc/fail2ban/filter.d/awd-scan.conf
+# 匹配 Nginx 显式拦截内部路径与漏洞扫描后返回的 444 状态码
+[Definition]
+failregex = ^<HOST> \S+ \S+ \[.*?\] "[A-Z]+ [^"]+ HTTP/[^"]+" 444 \d+
+ignoreregex =
+

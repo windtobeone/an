@@ -1,0 +1,6 @@
+# 复制为 /etc/fail2ban/filter.d/awd-auth.conf
+# 仅匹配登录端点返回的 401 / 429，避免会话过期触发业务 API 401 误封正常用户
+[Definition]
+failregex = ^<HOST> \S+ \S+ \[.*?\] "POST /api/auth/login(?:\?[^"]*)? HTTP/[^"]+" (?:401|429) \d+
+ignoreregex =
+

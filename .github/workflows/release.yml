@@ -205,8 +205,10 @@ jobs:
             tar -czf "dist-release/android-web-debugger_${VERSION}_linux_${ARCH}.tar.gz" -C "$STAGE" .
           done
 
+          tar -czf "dist-release/vps-deploy-templates.tar.gz" -C deploy/vps .
           cp deploy/install.sh dist-release/install.sh
           cp deploy/docker-compose.prod.yml dist-release/docker-compose.prod.yml
+          cp deploy/frpc.toml.example dist-release/frpc.toml.example
           cp deploy/Caddyfile dist-release/Caddyfile
           cp deploy/Caddyfile.host dist-release/Caddyfile.host
           chmod 0755 dist-release/install.sh
@@ -216,8 +218,10 @@ jobs:
             sha256sum \
               "android-web-debugger_${VERSION}_linux_amd64.tar.gz" \
               "android-web-debugger_${VERSION}_linux_arm64.tar.gz" \
+              vps-deploy-templates.tar.gz \
               install.sh \
               docker-compose.prod.yml \
+              frpc.toml.example \
               Caddyfile \
               Caddyfile.host > SHA256SUMS.txt
           )

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"log"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"github.com/local/android-web-debugger/internal/api"
 	"github.com/local/android-web-debugger/internal/config"
 	"github.com/local/android-web-debugger/internal/scrcpy"
+	"github.com/local/android-web-debugger/internal/tlsutil"
 )
 
 func main() {
@@ -49,12 +51,42 @@ func main() {
 		MaxFPS:  cfg.DefaultMaxFPS,
 	})
 	handler := api.NewHandler(cfg, adbMgr, sessions)
+	routes := handler.Routes()
 
 	listenAddr := cfg.EffectiveListenAddr()
-	srv := &http.Server{
+	httpServer := &http.Server{
 		Addr:              listenAddr,
-		Handler:           handler.Routes(),
+		Handler:           routes,
 		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	var tlsServer *http.Server
+	if cfg.TLSListenAddr != "" {
+		cert, desc, err := tlsutil.EnsureTLSCertificate(
+			cfg.DataDir,
+			cfg.TLSCertFile,
+			cfg.TLSKeyFile,
+			cfg.AutoSelfSignedTLS,
+			cfg.TLSExtraHosts,
+		)
+		if err != nil {
+			log.Fatalf("[startup] TLS init error: %v", err)
+		}
+		tlsServer = &http.Server{
+			Addr:              cfg.TLSListenAddr,
+			Handler:           routes,
+			ReadHeaderTimeout: 10 * time.Second,
+			TLSConfig: &tls.Config{
+				Certificates: []tls.Certificate{cert},
+				MinVersion:   tls.VersionTLS12,
+			},
+		}
+		go func() {
+			log.Printf("[server] HTTPS listening on %s (%s)", cfg.TLSListenAddr, desc)
+			if err := tlsServer.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Fatalf("[server] HTTPS fatal: %v", err)
+			}
+		}()
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -66,8 +98,8 @@ func main() {
 	}
 
 	go func() {
-		log.Printf("[server] listening on %s (adbSocket=%s, static=%s, scrcpyJar=%s)", listenAddr, adbMgr.SocketAddress(), staticDesc, cfg.ScrcpyServerPath)
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Printf("[server] HTTP listening on %s (adbSocket=%s, static=%s, scrcpyJar=%s)", listenAddr, adbMgr.SocketAddress(), staticDesc, cfg.ScrcpyServerPath)
+		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("[server] fatal: %v", err)
 		}
 	}()
@@ -77,6 +109,12 @@ func main() {
 	sessions.CloseAll()
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer shutdownCancel()
-	_ = srv.Shutdown(shutdownCtx)
+	if err := httpServer.Shutdown(shutdownCtx); err != nil {
+		log.Printf("[server] HTTP shutdown warning: %v", err)
+	}
+	if tlsServer != nil {
+		if err := tlsServer.Shutdown(shutdownCtx); err != nil {
+			log.Printf("[server] HTTPS shutdown warning: %v", err)
+		}
+	}
 }
-

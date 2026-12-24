@@ -1,0 +1,21 @@
+# 复制为 frpc.toml 后按实际 VPS 信息修改（权限建议设为 0600）
+serverAddr = "adb.example.com"
+serverPort = 7000
+
+auth.method = "token"
+auth.token = "CHANGE_ME_TO_SAME_FRP_TOKEN_AS_VPS"
+
+# 启用 TLS 加密隧道（适配家庭/公司 NAT 出口与防拦截）
+transport.tls.enable = true
+transport.heartbeatInterval = 15
+transport.heartbeatTimeout = 45
+loginFailExit = false
+
+[[proxies]]
+name = "android-web-debugger"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 18081
+# 默认 18081，避免与 NetOps Bastion (/root/pr) 的 18080 冲突，可复用同一个 VPS frps:7000
+remotePort = 18081
+

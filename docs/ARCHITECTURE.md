@@ -12,34 +12,41 @@
 - 内网自适应传输与解码：**Caddy 自签 HTTPS + WebCodecs (`VideoDecoder`) 硬解**为主通道，同时兼容 **HTTP + MSE (`jmuxer` fMP4)** 自动降级。
 - 同一套容器镜像通过环境变量无缝切换三种 ADB 接入模式：**无线 ADB**、**宿主机 ADB Socket 代理**、**容器 USB 直通**。
 
-### 1.1 数据流拓扑
+### 1.1 数据流拓扑（内网直连 + VPS FRP 穿透双通道）
 
 ```text
-+---------------------------+        HTTPS / WSS (443)        +---------------------+
-|  Browser (Vue 3 + TS)     | <=============================> |  Caddy Reverse Proxy|
-|  - WebCodecs VideoDecoder |        HTTP  / WS  (8080)       |  (Auto Self-Signed) |
-|  - MSE (jmuxer) Fallback  |                                 +----------+----------+
-|  - Input / Clipboard UI   |                                             | HTTP/WS (8080)
-+---------------------------+                                 +----------v----------+
-                                                              |  Go Backend Service |
-                                                              |  - REST & WS Gateway|
-                                                              |  - scrcpy Demuxer   |
-                                                              |  - ADB Manager      |
-                                                              +----------+----------+
-                                                                         |
-                                     +-----------------------------------+-----------------------------------+
-                                     |                                   |                                   |
-                          [Mode 1: 无线 ADB]                 [Mode 2: 宿主机 ADB 代理]          [Mode 3: USB 直通]
-                      adb connect <IP>:<PORT>            ADB_SERVER_SOCKET=tcp:<HOST>:5037     /dev/bus/usb + cgroup 189:*
-                                     |                                   |                                   |
-                                     +-----------------------------------+-----------------------------------+
-                                                                         |
-                                                                         v  ADB Forward TCP Tunnel
-                                                              +---------------------+
-                                                              |   Android Device    |
-                                                              |  scrcpy-server.jar  |
-                                                              |  (MediaCodec H.264) |
-                                                              +---------------------+
+                       ┌────────────────────────────────────────────────────┐
+                       │                 公网 VPS（可选外网入口）             │
+  外网浏览器 ──HTTPS─► │  Caddy（纯净 VPS） 或 宿主机既有 Nginx（共存/多网卡）  │
+  (WebCodecs + WSS)    │    ├─ 443 TLS 终结 + HSTS + 防扫描(444) + 登录限流    │
+                       │    └─ reverse_proxy ──► 127.0.0.1:18081            │
+                       │                            ▲                       │
+                       │                         frps (TLS 强制加密, TCP 7000)│
+                       └────────────────────────────▲───────────────────────┘
+                                                    │ FRP TLS 反向隧道（内网主动出站）
+                       ┌────────────────────────────┴───────────────────────┐
+                       │                 内网 Linux 主机（执行端）            │
+                       │  frpc（可选，Docker --profile frp / systemd）       │
+                       │    └─ 转发 ──► 127.0.0.1:18081 (Go HTTP，仅回环)    │
+                       │                                                    │
+  内网浏览器 ──HTTPS─► │  Go Backend Service（内置双监听 + 内嵌前端）          │
+  (局域网毫秒级直连)    │    ├─ LISTEN_ADDR=127.0.0.1:18081  (给 frpc/本机)  │
+                       │    ├─ TLS_LISTEN_ADDR=0.0.0.0:18443 (自动自签 HTTPS)│
+                       │    └─ REST / WS Gateway + scrcpy Demuxer + ADB     │
+                       └────────────────────────────┬───────────────────────┘
+                                                    │
+                    ┌───────────────────────────────┼───────────────────────────────┐
+                    │                               │                               │
+         [Mode 1: 无线 ADB]              [Mode 2: 宿主机 ADB 代理]        [Mode 3: USB 直通]
+     adb connect <IP>:<PORT>       ADB_SERVER_SOCKET=tcp:<HOST>:5037  /dev/bus/usb + cgroup 189:*
+                    │                               │                               │
+                    └───────────────────────────────┼───────────────────────────────┘
+                                                    ▼  ADB Smartsocket Tunnel
+                                         ┌─────────────────────┐
+                                         │   Android Device    │
+                                         │  scrcpy-server.jar  │
+                                         │  (MediaCodec H.264) │
+                                         └─────────────────────┘
 ```
 
 ---
@@ -64,6 +71,9 @@
 │       │   └── handler_test.go  # API、鉴权、SSRF、静态卫生与协议端到端单元测试
 │       ├── config/
 │       │   └── config.go        # 环境变量配置加载与 Fail-Closed 校验
+│       ├── tlsutil/
+│       │   ├── tls.go           # 内置 HTTPS 自动自签 ECDSA P-256 证书（全网卡 IP SAN）与加载
+│       │   └── tls_test.go      # 自签证书生成、0600 权限与复用单元测试
 │       ├── webui/
 │       │   └── embed.go         # go:embed 内嵌前端构建产物（支持 STATIC_DIR 覆盖）
 │       ├── adb/
@@ -107,14 +117,25 @@
 │   ├── ci.yml                   # GitHub Actions CI（Go vet/race 测试、前端 Vitest/构建、Docker 构建）
 │   └── release.yml              # GitHub Actions 双架构发版（GHCR 多架构镜像 + GitHub Release 发行包）
 ├── deploy/
-│   ├── Caddyfile                # Docker 模式 Caddy 反向代理配置（上游 debugger:8080）
-│   ├── Caddyfile.host           # 宿主机模式 Caddy 反向代理配置（上游 127.0.0.1:8080）
+│   ├── Caddyfile                # 本地开发 Docker Compose Caddy 配置（上游 debugger:8080）
+│   ├── Caddyfile.host           # 可选宿主机 Caddy 配置（上游 127.0.0.1:18081）
 │   ├── Dockerfile               # 跨架构多阶段构建（内嵌前端 + 非 Root + scrcpy SHA-256 校验）
 │   ├── docker-compose.yml       # 本地开发/源码构建编排
-│   ├── docker-compose.prod.yml  # 生产零源码编排（直接拉取 GHCR 多架构镜像）
-│   ├── install.sh               # 生产机双模式（docker / host）一键安装、升级与卸载脚本
-│   └── systemd/
-│       └── android-web-debugger.service # 宿主机非 Root systemd 托管服务单元
+│   ├── docker-compose.prod.yml  # 内网生产编排（GHCR 镜像 + 内置双监听 + 可选 frpc profile）
+│   ├── frpc.toml.example        # 内网机 frpc TLS 反向隧道模板（remotePort=18081）
+│   ├── install.sh               # 生产机双模式（docker / host）+ 可选 frpc 一键部署/升级脚本
+│   ├── systemd/
+│   │   └── android-web-debugger.service # 宿主机非 Root systemd 托管服务单元
+│   └── vps/                     # 公网 VPS 入口模板（纯净 Caddy 模式 / 宿主机 Nginx 共存模式 + Fail2ban）
+│       ├── docker-compose.yml
+│       ├── docker-compose.nginx.yml
+│       ├── frps.toml.example
+│       ├── frps.nginx.toml.example
+│       ├── Caddyfile.example
+│       ├── nginx-awd.conf.example
+│       ├── fail2ban-awd-auth.filter.example
+│       ├── fail2ban-awd-scan.filter.example
+│       └── fail2ban-awd.jail.example
 └── README.md                    # 快速部署与 VMware/小米调试指南
 ```
 
@@ -317,7 +338,12 @@
 | 变量名 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `PORT` | `8080` | Go HTTP/WS 服务默认监听端口（当 `LISTEN_ADDR` 未设置时监听 `:<PORT>`） |
-| `LISTEN_ADDR` | 空（宿主机服务默认 `127.0.0.1:8080`） | 显式监听地址（`host:port`），优先于 `PORT`；宿主机模式默认绑定回环地址配合反代使用 |
+| `LISTEN_ADDR` | 空（生产默认 `127.0.0.1:18081`） | 显式 HTTP 监听地址（`host:port`），优先于 `PORT`；生产环境默认仅绑定回环供 `frpc` 或本机反代回源 |
+| `TLS_LISTEN_ADDR` | 空（生产默认 `0.0.0.0:18443`） | 可选内置 HTTPS 双监听地址（启用后内网直连免额外 Caddy 容器即可激活 WebCodecs） |
+| `AUTO_SELF_SIGNED_TLS` | `false`（生产默认 `true`） | 当启用 `TLS_LISTEN_ADDR` 且未提供自定义证书时，自动生成含本机全部网卡 IP SAN 的 ECDSA P-256 自签证书并持久化于 `<DATA_DIR>/certs/`（私钥 `0600`） |
+| `TLS_CERT_FILE` / `TLS_KEY_FILE` | 空 | 可选自定义 HTTPS 证书与私钥路径（需同时提供） |
+| `TLS_EXTRA_HOSTS` | 空 | 逗号分隔的额外自签证书 SAN 域名或 IP（如局域网域名或 Tailscale IP） |
+| `DATA_DIR` | `/home/debugger/data` 或 `/var/lib/android-web-debugger` | 运行时持久化数据目录（存放自动生成的自签 TLS 证书 `certs/server.{crt,key}`） |
 | `AUTH_TOKEN` | 必填（>=16 字节） | 访问鉴权口令（未配置且未开启 `ALLOW_UNAUTHENTICATED=true` 时拒绝启动） |
 | `ALLOW_UNAUTHENTICATED` | `false` | 显式设为 `true` 才允许免鉴权模式（仅限隔离本地开发） |
 | `ALLOWED_ORIGINS` | 空 | 逗号分隔的额外 WebSocket/CORS 允许来源白名单（如 `https://adb.example.com`） |
@@ -332,9 +358,11 @@
 | `DEFAULT_BIT_RATE` | `4000000` | 默认码率（bps） |
 | `DEFAULT_MAX_FPS` | `60` | 默认帧率上限 |
 
-### 5.2 网关与解码自适应策略
+### 5.2 双通道接入与解码自适应策略
 
-- **Caddy 网关**：同时对外提供 `HTTPS_PORT`（默认 `18443` -> 容器 `8443`，HTTPS 自签本地 CA / 受 `on_demand_tls { permission http http://debugger:8080/internal/tls-ask }` 门禁保护的 On-Demand TLS）与 `HTTP_PORT`（默认 `18080` -> 容器 `8080`，HTTP）入口；对外屏蔽 `/internal/*`（返回 `404`），代理 `/api/*`、`/ws/*` 及静态前端资源，并对 `/ws/*` 禁用缓冲（`flush_interval -1`）。
+- **内网直连通道（内置双监听 HTTPS）**：生产模式下 Go 进程原生同时监听 `LISTEN_ADDR=127.0.0.1:18081`（给 `frpc` 或本机反代）与 `TLS_LISTEN_ADDR=0.0.0.0:18443`（`AUTO_SELF_SIGNED_TLS=true`，自动签发并持久化含宿主机全部网卡 IP SAN 的 ECDSA P-256 自签证书，TLS 最低版本 1.2）。内网浏览器访问 `https://<内网IP>:18443` 即可直接激活 WebCodecs 硬解且延迟低至 20–30ms，无需额外维护内网 Caddy 容器。
+- **外网穿透通道（FRP TLS 隧道 + VPS 网关）**：内网机可选启用 `frpc`（Docker `--profile frp` 或宿主机 `android-web-debugger-frpc.service`），经 TLS 强制加密隧道连接公网 VPS 上的 `frps`（TCP 7000，支持与 `/root/pr` 复用同一 `frps` 实例，独立映射到 `127.0.0.1:18081`）。VPS 端经 Caddy 或宿主机既有 Nginx 终结正规 HTTPS/WSS 证书、补充 HSTS、放行 `512m` APK 上传、阻断 `/internal/*` 与恶意扫描并启用登录限流与 Fail2ban（仅封 `http,https` 保护 7000 隧道）。
+- **本地开发 Caddy 网关**：源码开发编排 `deploy/docker-compose.yml` 保留 Caddy 反向代理（受 `/internal/tls-ask` On-Demand TLS 门禁保护），方便本地测试 HTTPS/HTTP 双入口。
 - **前端解码器自动选择与热切换**：
   1. 检测 `window.isSecureContext && typeof VideoDecoder !== 'undefined'`：优先使用 **WebCodecs (`VideoDecoder`)**，通过解析 H.264 SPS NAL 计算精确 `avc1.PPCCLL` Codec String，并自动合并 SPS/PPS + IDR 送入硬件解码渲染至 `<canvas>`。
   2. 否则（或用户手动切换）：降级至 **MSE (`jmuxer`)**，将 H.264 Annex-B 实时封装为 fMP4 送入 `<video>` 播放（非安全上下文下禁用 `WebCodecs` 选项并提示需 HTTPS）。
@@ -344,7 +372,7 @@
 
 - **非 Root 最小权限 USB 直通**：`deploy/docker-compose.yml` 彻底移除 `privileged: true`，以非特权用户 `user: "1000:0"` 运行 `debugger` 容器，启用 `cap_drop: [ALL]` 与 `security_opt: ["no-new-privileges:true"]`，通过 `device_cgroup_rules: ["c 189:* rmw"]` + `/dev/bus/usb:/dev/bus/usb` 精准授权 USB 字符设备访问与热插拔节点重枚举；ADB 密钥持久化卷挂载至 `/home/debugger/.android`（目录 `0700`，私钥 `0600`）。`caddy` 容器同样启用 `cap_drop: [ALL]` 与 `no-new-privileges:true`。
 - **可复现与完整性校验构建**：`deploy/Dockerfile` 采用 `--platform=$BUILDPLATFORM` 原生交叉构建 `linux/amd64` + `linux/arm64` 双架构镜像；前端阶段强制 `npm ci` 并将产物内嵌至 Go 二进制 `backend/internal/webui/dist`；下载 `scrcpy-server-v5.0.1` 后使用固定 `ARG SCRCPY_SHA256` 执行 `sha256sum -c -` 完整性校验，阻断供应链篡改。
-- **双模式零源码发布体系（GitHub Actions）**：推送 `v*` Tag 或在 GitHub Actions 手动 `Run workflow` 时，`.github/workflows/release.yml` 自动将 `linux/amd64` + `linux/arm64` 容器镜像发布至 `ghcr.io/windtobeone/an`（版本号 + `latest`），并同步发布 GitHub Release（双架构原生发行包 `tar.gz`、`SHA256SUMS.txt`、`docker-compose.prod.yml`、`Caddyfile`、`Caddyfile.host` 与 `install.sh`）；生产机无需拉取 Git 仓库即可通过 `install.sh --mode docker|host` 一键部署（宿主机模式默认 `LISTEN_ADDR=127.0.0.1:8080`，详见 [docs/DEPLOYMENT.md](./DEPLOYMENT.md)）。
+- **双模式零源码发布体系（GitHub Actions）**：推送 `v*` Tag 或在 GitHub Actions 手动 `Run workflow` 时，`.github/workflows/release.yml` 自动将 `linux/amd64` + `linux/arm64` 容器镜像发布至 `ghcr.io/windtobeone/an`（版本号 + `latest`），并同步发布 GitHub Release（双架构原生发行包 `tar.gz`、`SHA256SUMS.txt`、`docker-compose.prod.yml`、`frpc.toml.example`、`vps-deploy-templates.tar.gz` 与 `install.sh`）；生产机无需拉取 Git 仓库即可通过 `install.sh --mode docker|host` 一键部署内网主服务及可选 `frpc` 穿透（生产默认 `LISTEN_ADDR=127.0.0.1:18081`、`TLS_LISTEN_ADDR=0.0.0.0:18443`、`FRP_REMOTE_PORT=18081`，与 `/root/pr` 零端口冲突共存，详见 [docs/DEPLOYMENT.md](./DEPLOYMENT.md)）。
 - 注意：宿主机/虚拟机 OS 层不得同时运行占用 USB 接口的 `adb server`（除非显式改用 `ADB_SERVER_SOCKET` 代理模式）。
 
 ### 5.4 容器健康检查与日志轮转策略

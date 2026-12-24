@@ -1,0 +1,26 @@
+# 复制为 /etc/fail2ban/jail.d/android-web-debugger.conf
+# 注意：
+# 1. Debian/Ubuntu 默认 jail.d/defaults-debian.conf 可能设置 backend = systemd，
+#    读取 Nginx 文件日志必须显式指定 backend = auto！
+# 2. 必须仅封禁 port = http,https（禁止使用 allports），避免共享出口 IP 触发封禁后连带切断 TCP 7000 的 frpc 隧道。
+
+[awd-auth]
+enabled  = true
+backend  = auto
+port     = http,https
+filter   = awd-auth
+logpath  = /var/log/nginx/awd_access.log
+findtime = 10m
+maxretry = 3
+bantime  = 30m
+
+[awd-scan]
+enabled  = true
+backend  = auto
+port     = http,https
+filter   = awd-scan
+logpath  = /var/log/nginx/awd_access.log
+findtime = 10m
+maxretry = 3
+bantime  = 30m
+
