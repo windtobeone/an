@@ -26,8 +26,8 @@ adb -a -P 5037 nodaemon server
 ```
 并在 `docker-compose.yml` 中设置 `ADB_SERVER_SOCKET=tcp:host.docker.internal:5037`。
 
-#### 方式 C：容器直通 USB（当前默认启用）
-`deploy/docker-compose.yml` 已默认开启 `privileged: true` 并挂载 `/dev/bus/usb:/dev/bus/usb`。在 VMware 中只需通过 `虚拟机 -> 可移动设备 -> 连接小米手机` 将 USB 透传进虚拟机即可（确保虚拟机 OS 本身未运行 `adb server` 抢占 USB 接口）。
+#### 方式 C：容器直通 USB（当前默认启用，非特权最小权限）
+`deploy/docker-compose.yml` 默认以非 root 用户（`1000:0`）+ `cap_drop: [ALL]` + `device_cgroup_rules: ["c 189:* rmw"]` 挂载 `/dev/bus/usb:/dev/bus/usb`（无需 `privileged: true`）。在 VMware 中只需通过 `虚拟机 -> 可移动设备 -> 连接小米手机` 将 USB 透传进虚拟机即可（确保虚拟机 OS 本身未运行 `adb server` 抢占 USB 接口）。如通过自定义域名访问 HTTPS，可在 `deploy/.env` 中配置 `TLS_ALLOWED_HOSTS`。
 
 ### 3. 配置访问令牌并启动服务
 

@@ -1,8 +1,8 @@
 # Stage 1: Build Vue 3 + TypeScript frontend
 FROM node:20-alpine AS frontend-builder
 WORKDIR /src
-COPY frontend/package.json frontend/package-lock.json* ./
-RUN npm install --no-audit --no-fund
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci --no-audit --no-fund
 COPY frontend/ ./
 RUN npm run build
 
@@ -14,23 +14,31 @@ RUN go mod download
 COPY backend/ ./
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /out/android-web-debugger ./cmd/server
 
-# Stage 3: Minimal runtime image with adb and scrcpy-server v5.0.1
+# Stage 3: Minimal non-root runtime image with adb and SHA-256 verified scrcpy-server v5.0.1
 FROM alpine:3.20
 RUN apk add --no-cache android-tools ca-certificates curl tzdata && \
-    mkdir -p /app /root/.android
+    adduser -D -u 1000 -G root debugger && \
+    mkdir -p /app /home/debugger/.android && \
+    chmod 700 /home/debugger/.android
 
 ARG SCRCPY_VERSION=v5.0.1
+ARG SCRCPY_SHA256=764eb6f79811d5211fe9df341120882ba9994c7a61b897d7bf3fb662e53bc536
 RUN curl -fsSL -o /app/scrcpy-server.jar \
     "https://github.com/Genymobile/scrcpy/releases/download/${SCRCPY_VERSION}/scrcpy-server-${SCRCPY_VERSION}" && \
-    test -s /app/scrcpy-server.jar
+    echo "${SCRCPY_SHA256}  /app/scrcpy-server.jar" | sha256sum -c -
 
 COPY --from=backend-builder /out/android-web-debugger /app/android-web-debugger
 COPY --from=frontend-builder /src/dist /app/dist
+RUN chown -R 1000:0 /app /home/debugger && \
+    chmod 755 /app/android-web-debugger && \
+    chmod 644 /app/scrcpy-server.jar
 
-ENV PORT=8080 \
+ENV HOME=/home/debugger \
+    ANDROID_USER_HOME=/home/debugger/.android \
+    PORT=8080 \
     SCRCPY_SERVER_PATH=/app/scrcpy-server.jar \
     STATIC_DIR=/app/dist
 
+USER 1000:0
 EXPOSE 8080
 ENTRYPOINT ["/app/android-web-debugger"]
-

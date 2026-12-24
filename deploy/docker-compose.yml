@@ -5,6 +5,13 @@ services:
       dockerfile: deploy/Dockerfile
     container_name: android-web-debugger
     restart: unless-stopped
+    user: "1000:0"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    device_cgroup_rules:
+      - "c 189:* rmw"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     environment:
@@ -12,6 +19,7 @@ services:
       - AUTH_TOKEN
       - ALLOW_UNAUTHENTICATED
       - ALLOWED_ORIGINS
+      - TLS_ALLOWED_HOSTS
       - TRUSTED_PROXY_CIDRS
       - ADB_CONNECT_ALLOW_CIDRS
       - ADB_SERVER_SOCKET
@@ -19,9 +27,8 @@ services:
       - DEFAULT_MAX_SIZE=${DEFAULT_MAX_SIZE:-1080}
       - DEFAULT_BIT_RATE=${DEFAULT_BIT_RATE:-4000000}
       - DEFAULT_MAX_FPS=${DEFAULT_MAX_FPS:-60}
-    privileged: true
     volumes:
-      - adb_keys:/root/.android
+      - adb_keys:/home/debugger/.android
       - /dev/bus/usb:/dev/bus/usb
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/api/health"]
@@ -42,6 +49,10 @@ services:
     depends_on:
       debugger:
         condition: service_healthy
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "${HTTP_PORT:-18080}:8080"
       - "${HTTPS_PORT:-18443}:8443"
@@ -59,4 +70,3 @@ volumes:
   adb_keys:
   caddy_data:
   caddy_config:
-

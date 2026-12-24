@@ -18,6 +18,7 @@ type Config struct {
 	AuthToken            string
 	AllowUnauthenticated bool
 	AllowedOrigins       []string
+	TLSAllowedHosts      []string
 	TrustedProxyCIDRs    []string
 	ADBConnectAllowCIDRs []string
 	ADBServerSocket      string
@@ -36,6 +37,7 @@ func Load() Config {
 		AuthToken:            strings.TrimSpace(os.Getenv("AUTH_TOKEN")),
 		AllowUnauthenticated: strings.EqualFold(strings.TrimSpace(os.Getenv("ALLOW_UNAUTHENTICATED")), "true"),
 		AllowedOrigins:       splitCSV(os.Getenv("ALLOWED_ORIGINS")),
+		TLSAllowedHosts:      splitCSV(os.Getenv("TLS_ALLOWED_HOSTS")),
 		TrustedProxyCIDRs:    splitCSV(getEnv("TRUSTED_PROXY_CIDRS", defaultTrustedProxyCIDRs)),
 		ADBConnectAllowCIDRs: splitCSV(getEnv("ADB_CONNECT_ALLOW_CIDRS", defaultADBConnectAllowCIDRs)),
 		ADBServerSocket:      os.Getenv("ADB_SERVER_SOCKET"),

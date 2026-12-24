@@ -30,7 +30,7 @@
                                      +-----------------------------------+-----------------------------------+
                                      |                                   |                                   |
                           [Mode 1: 无线 ADB]                 [Mode 2: 宿主机 ADB 代理]          [Mode 3: USB 直通]
-                      adb connect <IP>:<PORT>            ADB_SERVER_SOCKET=tcp:<HOST>:5037     /dev/bus/usb + privileged
+                      adb connect <IP>:<PORT>            ADB_SERVER_SOCKET=tcp:<HOST>:5037     /dev/bus/usb + cgroup 189:*
                                      |                                   |                                   |
                                      +-----------------------------------+-----------------------------------+
                                                                          |
@@ -198,6 +198,8 @@
 - **严格 WebSocket `CheckOrigin`**：拒绝非同源 `Origin`（仅允许与当前请求 `Host` 同源或显式列入 `ALLOWED_ORIGINS`），彻底阻断跨站 WebSocket 劫持（CSWSH）。
 - **防 SSRF 与 CLI 选项注入**：`/api/devices/connect` 与 `disconnect` 强制 `host:port` 格式、禁止前导 `-` 及控制字符；`connect` 解析目标 IP（含 IPv4-mapped IPv6 `Unmap`），拦截回环（`127.0.0.0/8`、`::1`）、链路本地/云元数据（`169.254.0.0/16`、`fe80::/10`）、组播/未指定地址及 `localhost`/`host.docker.internal`，默认仅放行私网 LAN + Tailscale CGNAT + IPv6 ULA（可通过 `ADB_CONNECT_ALLOW_CIDRS` 自定义）。
 - **并发与输入边界限流**：上传接口并发上限 `2`（落盘前先校验 `.apk` 后缀与安全文件名，拒绝 `..` 及 Header 特殊字符）；Logcat WebSocket 并发上限 `8`；活跃 `scrcpy` 设备会话上限 `16`；流参数强制钳制在安全区间（`maxSize: 240..2560`、`bitRate: 250000..20000000`、`maxFps: 1..120`、`tcpip port: 1024..65535`）。
+- **HTTP 安全响应头与静态资源卫生**：所有响应统一注入 `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer` 与严格 `Content-Security-Policy`（`default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' ws: wss:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'`）。静态托管基于 `os.DirFS` 约束目录边界：点文件（`/.env`、`/.git/*`）、敏感后缀（`.map`/`.pem`/`.key`/`.db` 等）、`/stats.json` 以及不存在的 `/assets/*` 均直接返回 `404`（不走 SPA 回退）；已存在的哈希资源 `/assets/*` 返回 `Cache-Control: public, max-age=31536000, immutable` 与强 `ETag`（支持 `304 Not Modified` 并保留安全头与缓存头）。
+- **Caddy On-Demand TLS 内部鉴权门禁**：后端暴露内部接口 `GET /internal/tls-ask?domain=<host>`，仅允许回环或 `TRUSTED_PROXY_CIDRS` 内可信代理访问，仅放行 `localhost`、私网 LAN / Tailscale (`100.64.0.0/10`) / IPv6 ULA IP 及 `TLS_ALLOWED_HOSTS` 白名单域名；Caddy 在公网入口拦截 `/internal/*` 直接返回 `404`，防止被任意域名滥用触发无限自签证书签发。
 
 错误统一格式（HTTP 4xx/5xx）：
 ```json
@@ -300,6 +302,7 @@
 | `AUTH_TOKEN` | 必填（>=16 字节） | 访问鉴权口令（未配置且未开启 `ALLOW_UNAUTHENTICATED=true` 时拒绝启动） |
 | `ALLOW_UNAUTHENTICATED` | `false` | 显式设为 `true` 才允许免鉴权模式（仅限隔离本地开发） |
 | `ALLOWED_ORIGINS` | 空 | 逗号分隔的额外 WebSocket/CORS 允许来源白名单（如 `https://adb.example.com`） |
+| `TLS_ALLOWED_HOSTS` | 空 | 逗号分隔的额外 Caddy On-Demand TLS 允许签发证书的主机名/域名白名单 |
 | `TRUSTED_PROXY_CIDRS` | 私网与回环 CIDR | 解析 `X-Forwarded-For` / `X-Forwarded-Proto` 时可信反向代理网段 |
 | `ADB_CONNECT_ALLOW_CIDRS` | 私网/Tailscale/ULA | 允许 `/api/devices/connect` 连接的目标设备网段白名单 |
 | `ADB_SERVER_SOCKET` | 空 | 如配置 `tcp:host.docker.internal:5037`，则复用宿主机 `adb server` |
@@ -312,15 +315,16 @@
 
 ### 5.2 网关与解码自适应策略
 
-- **Caddy 网关**：同时对外提供 `HTTPS_PORT`（默认 `18443` -> 容器 `8443`，HTTPS 自签本地 CA / On-Demand TLS）与 `HTTP_PORT`（默认 `18080` -> 容器 `8080`，HTTP）入口；自动代理 `/api/*`、`/ws/*` 及静态前端资源，并对 `/ws/*` 禁用缓冲（`flush_interval -1`）。
+- **Caddy 网关**：同时对外提供 `HTTPS_PORT`（默认 `18443` -> 容器 `8443`，HTTPS 自签本地 CA / 受 `on_demand_tls { permission http http://debugger:8080/internal/tls-ask }` 门禁保护的 On-Demand TLS）与 `HTTP_PORT`（默认 `18080` -> 容器 `8080`，HTTP）入口；对外屏蔽 `/internal/*`（返回 `404`），代理 `/api/*`、`/ws/*` 及静态前端资源，并对 `/ws/*` 禁用缓冲（`flush_interval -1`）。
 - **前端解码器自动选择与热切换**：
   1. 检测 `window.isSecureContext && typeof VideoDecoder !== 'undefined'`：优先使用 **WebCodecs (`VideoDecoder`)**，通过解析 H.264 SPS NAL 计算精确 `avc1.PPCCLL` Codec String，并自动合并 SPS/PPS + IDR 送入硬件解码渲染至 `<canvas>`。
   2. 否则（或用户手动切换）：降级至 **MSE (`jmuxer`)**，将 H.264 Annex-B 实时封装为 fMP4 送入 `<video>` 播放（非安全上下文下禁用 `WebCodecs` 选项并提示需 HTTPS）。
   3. **运行中热切换与生命周期复位**：`StreamStage` 缓存最新 `SPS/PPS` 配置帧；当用户在投屏过程中切换 `WebCodecs` / `MSE` 时，立即向新解码器回放缓存配置帧并下发 `reset_video` 请求新 IDR 关键帧；收到 `session` 分辨率事件时同步调用 `onSessionResize()` 在后续 `isConfig`/`isKeyFrame` 到达前完成解码器尺寸重置；切换设备下拉框时自动切换或停止流并清空设备剪贴板/Logcat 缓冲；后端采用严格 `m.mu -> s.mu` 锁序防止空闲回收 TOCTOU 竞态，且 WS 断开时立即 `Unsubscribe` 唤醒写协程。
 
-### 5.3 容器默认 USB 直通策略
+### 5.3 容器最小权限与构建供应链策略
 
-- `deploy/docker-compose.yml` 默认启用 `privileged: true` 并通过 `volumes` 挂载 `/dev/bus/usb:/dev/bus/usb` 到 `debugger` 容器，使容器内 `adb` 无需宿主机额外配置即可直接枚举并连接 VMware 透传进来的 Android USB 设备（支持热插拔节点重枚举）。
+- **非 Root 最小权限 USB 直通**：`deploy/docker-compose.yml` 彻底移除 `privileged: true`，以非特权用户 `user: "1000:0"` 运行 `debugger` 容器，启用 `cap_drop: [ALL]` 与 `security_opt: ["no-new-privileges:true"]`，通过 `device_cgroup_rules: ["c 189:* rmw"]` + `/dev/bus/usb:/dev/bus/usb` 精准授权 USB 字符设备访问与热插拔节点重枚举；ADB 密钥持久化卷挂载至 `/home/debugger/.android`（目录 `0700`，私钥 `0600`）。`caddy` 容器同样启用 `cap_drop: [ALL]` 与 `no-new-privileges:true`。
+- **可复现与完整性校验构建**：`deploy/Dockerfile` 前端阶段强制 `npm ci` 锁定 `package-lock.json` 依赖树；下载 `scrcpy-server-v5.0.1` 后使用固定 `ARG SCRCPY_SHA256` 执行 `sha256sum -c -` 完整性校验，阻断供应链篡改。
 - 注意：宿主机/虚拟机 OS 层不得同时运行占用 USB 接口的 `adb server`（除非显式改用 `ADB_SERVER_SOCKET` 代理模式）。
 
 ### 5.4 容器健康检查与日志轮转策略

@@ -373,3 +373,110 @@ func TestSSRFAndOptionInjectionValidation(t *testing.T) {
 	}
 }
 
+func TestStaticServingHygieneHeadersAndTLSAsk(t *testing.T) {
+	staticDir := t.TempDir()
+	assetsDir := filepath.Join(staticDir, "assets")
+	if err := os.MkdirAll(assetsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(staticDir, "index.html"), []byte("<!doctype html><html>ok</html>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(assetsDir, "index-abc123.js"), []byte("console.log('ok');"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Even if a sensitive file somehow exists in staticDir, it must return 404.
+	if err := os.WriteFile(filepath.Join(staticDir, ".env"), []byte("SECRET=1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Config{
+		StaticDir:            staticDir,
+		AllowUnauthenticated: true,
+		TrustedProxyCIDRs:    []string{"172.16.0.0/12"},
+		TLSAllowedHosts:      []string{"adb.home.example"},
+	}
+	srv := NewHandler(cfg, &fakeADB{}, scrcpy.NewSessionManager(nil, "", scrcpy.StreamParams{})).Routes()
+
+	// Root SPA returns 200 with security headers and no-cache
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("root status = %d, want 200", rec.Code)
+	}
+	for _, hdr := range []string{"X-Content-Type-Options", "X-Frame-Options", "Referrer-Policy", "Content-Security-Policy"} {
+		if rec.Header().Get(hdr) == "" {
+			t.Fatalf("missing security header %s on /", hdr)
+		}
+	}
+	if !strings.Contains(rec.Header().Get("Cache-Control"), "no-cache") {
+		t.Fatalf("unexpected Cache-Control on /: %q", rec.Header().Get("Cache-Control"))
+	}
+
+	// Hashed asset returns immutable + ETag, and 304 preserves security & cache headers
+	req = httptest.NewRequest(http.MethodGet, "/assets/index-abc123.js", nil)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("asset status = %d, want 200", rec.Code)
+	}
+	etag := rec.Header().Get("ETag")
+	if etag == "" || !strings.Contains(rec.Header().Get("Cache-Control"), "immutable") {
+		t.Fatalf("asset missing ETag or immutable Cache-Control: etag=%q cc=%q", etag, rec.Header().Get("Cache-Control"))
+	}
+
+	req304 := httptest.NewRequest(http.MethodGet, "/assets/index-abc123.js", nil)
+	req304.Header.Set("If-None-Match", etag)
+	rec304 := httptest.NewRecorder()
+	srv.ServeHTTP(rec304, req304)
+	if rec304.Code != http.StatusNotModified {
+		t.Fatalf("expected 304 for matching ETag, got %d", rec304.Code)
+	}
+	if rec304.Header().Get("X-Content-Type-Options") != "nosniff" || !strings.Contains(rec304.Header().Get("Cache-Control"), "immutable") {
+		t.Fatalf("304 lost security or cache headers: %+v", rec304.Header())
+	}
+
+	// Sensitive & missing asset paths return 404 (never SPA index.html)
+	for _, probe := range []string{
+		"/.env",
+		"/.git/HEAD",
+		"/stats.json",
+		"/assets/missing.js",
+		"/assets/index-abc123.js.map",
+		"/app.js.map",
+		"/internal/unknown",
+	} {
+		pReq := httptest.NewRequest(http.MethodGet, probe, nil)
+		pRec := httptest.NewRecorder()
+		srv.ServeHTTP(pRec, pReq)
+		if pRec.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 for %q, got %d (body=%q)", probe, pRec.Code, pRec.Body.String())
+		}
+	}
+
+	// /internal/tls-ask allows private/Tailscale/configured hosts from trusted proxy, blocks public/untrusted
+	tlsCases := []struct {
+		remote string
+		domain string
+		want   int
+	}{
+		{"172.18.0.3:45678", "192.168.201.131", http.StatusOK},
+		{"172.18.0.3:45678", "100.64.10.2", http.StatusOK},
+		{"172.18.0.3:45678", "localhost", http.StatusOK},
+		{"172.18.0.3:45678", "adb.home.example", http.StatusOK},
+		{"172.18.0.3:45678", "evil.example.com", http.StatusForbidden},
+		{"172.18.0.3:45678", "8.8.8.8", http.StatusForbidden},
+		{"203.0.113.5:45678", "192.168.201.131", http.StatusForbidden},
+	}
+	for _, tc := range tlsCases {
+		tReq := httptest.NewRequest(http.MethodGet, "/internal/tls-ask?domain="+tc.domain, nil)
+		tReq.RemoteAddr = tc.remote
+		tRec := httptest.NewRecorder()
+		srv.ServeHTTP(tRec, tReq)
+		if tRec.Code != tc.want {
+			t.Fatalf("tls-ask remote=%s domain=%s: got %d, want %d", tc.remote, tc.domain, tRec.Code, tc.want)
+		}
+	}
+}
+
