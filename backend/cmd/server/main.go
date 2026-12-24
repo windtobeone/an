@@ -68,6 +68,7 @@ func main() {
 
 	<-ctx.Done()
 	log.Println("[server] shutting down...")
+	sessions.CloseAll()
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer shutdownCancel()
 	_ = srv.Shutdown(shutdownCtx)

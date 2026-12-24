@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref } from 'vue'
+import { fetchJSON } from '../utils/http'
 
 const emit = defineEmits<{
   (e: 'authenticated'): void
@@ -16,25 +17,18 @@ async function submitLogin() {
   errorText.value = ''
 
   try {
-    const res = await fetch('/api/auth/login', {
+    const { status, ok, errorText: serverErr } = await fetchJSON<{ ok?: boolean; error?: string }>('/api/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ token: val })
     })
-    let msg = ''
-    try {
-      const data = (await res.json()) as { error?: string }
-      msg = data.error || ''
-    } catch {
-      msg = `HTTP ${res.status}`
-    }
-    if (!res.ok) {
-      if (res.status === 429) {
+    if (!ok) {
+      if (status === 429) {
         errorText.value = '登录失败次数过多，请 5 分钟后再试'
-      } else if (res.status === 401) {
+      } else if (status === 401) {
         errorText.value = '访问令牌错误，请检查 AUTH_TOKEN'
       } else {
-        errorText.value = msg || '认证失败'
+        errorText.value = serverErr || '认证失败'
       }
       return
     }

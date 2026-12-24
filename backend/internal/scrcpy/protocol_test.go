@@ -3,6 +3,7 @@ package scrcpy
 import (
 	"bytes"
 	"encoding/binary"
+	"math"
 	"testing"
 )
 
@@ -122,6 +123,22 @@ func TestReadDeviceMessage(t *testing.T) {
 	msg2, err := ReadDeviceMessage(&buf)
 	if err != nil || msg2.Type != DeviceMsgAckClipboard || msg2.Sequence != 42 {
 		t.Fatalf("unexpected ack msg: %+v err=%v", msg2, err)
+	}
+}
+
+func TestClampFloatNaN(t *testing.T) {
+	nan := float32(math.NaN())
+	if got := clampFloat(nan, -1.0, 1.0); got != 0 {
+		t.Fatalf("clampFloat(NaN, -1, 1) = %v, want 0", got)
+	}
+	if got := clampFloat(nan, 0.0, 1.0); got != 0 {
+		t.Fatalf("clampFloat(NaN, 0, 1) = %v, want 0", got)
+	}
+	if got := floatToU16FP(nan); got != 0 {
+		t.Fatalf("floatToU16FP(NaN) = %d, want 0", got)
+	}
+	if got := floatToI16FP(nan); got != 0 {
+		t.Fatalf("floatToI16FP(NaN) = %d, want 0", got)
 	}
 }
 

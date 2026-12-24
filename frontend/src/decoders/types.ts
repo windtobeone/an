@@ -1,5 +1,11 @@
 export type DecoderKind = 'webcodecs' | 'mse'
 
+export interface DecoderCallbacks {
+  onFrameDecoded?: () => void
+  onError?: (err: string) => void
+  onRequestKeyframe?: () => void
+}
+
 export interface VideoDecoderAdapter {
   readonly kind: DecoderKind
   init(container: HTMLElement, width: number, height: number): void

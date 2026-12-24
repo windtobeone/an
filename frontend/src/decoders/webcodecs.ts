@@ -1,5 +1,5 @@
 import { extractH264CodecString } from './sps'
-import type { VideoDecoderAdapter } from './types'
+import type { DecoderCallbacks, VideoDecoderAdapter } from './types'
 
 export class WebCodecsDecoderAdapter implements VideoDecoderAdapter {
   readonly kind = 'webcodecs' as const
@@ -16,11 +16,7 @@ export class WebCodecsDecoderAdapter implements VideoDecoderAdapter {
   private onError?: (err: string) => void
   private onRequestKeyframe?: () => void
 
-  constructor(callbacks?: {
-    onFrameDecoded?: () => void
-    onError?: (err: string) => void
-    onRequestKeyframe?: () => void
-  }) {
+  constructor(callbacks?: DecoderCallbacks) {
     this.onFrameDecoded = callbacks?.onFrameDecoded
     this.onError = callbacks?.onError
     this.onRequestKeyframe = callbacks?.onRequestKeyframe

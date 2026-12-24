@@ -36,6 +36,8 @@ const pinchPoint = ref<{ x: number; y: number } | null>(null)
 const isDraggingFile = ref(false)
 let dragDepth = 0
 let wheelPinching = false
+const wheelPinchTimers: number[] = []
+let lastPointerPos = { x: 0.5, y: 0.5 }
 
 const POINTER_PRIMARY = -2
 const POINTER_VIRTUAL = -3
@@ -147,6 +149,7 @@ function onPointerDown(e: PointerEvent) {
   activeTouchId.value = e.pointerId
 
   const { x, y } = normalizePointerPosition(e.clientX, e.clientY, rect)
+  lastPointerPos = { x, y }
   if (e.ctrlKey || e.altKey) {
     isPinching.value = true
     pinchPoint.value = { x, y }
@@ -163,6 +166,7 @@ function onPointerMove(e: PointerEvent) {
   const rect = getMediaRect()
   if (!rect) return
   const { x, y } = normalizePointerPosition(e.clientX, e.clientY, rect)
+  lastPointerPos = { x, y }
   if (isPinching.value) {
     pinchPoint.value = { x, y }
     emitPinchTouch('move', x, y)
@@ -183,6 +187,7 @@ function onPointerUp(e: PointerEvent) {
     return
   }
   const { x, y } = normalizePointerPosition(e.clientX, e.clientY, rect)
+  lastPointerPos = { x, y }
   if (isPinching.value) {
     emitPinchTouch('up', x, y)
     isPinching.value = false
@@ -190,6 +195,34 @@ function onPointerUp(e: PointerEvent) {
   } else {
     emit('control', { type: 'touch', action: 'up', x, y, pointerId: POINTER_PRIMARY, buttons: 0 })
   }
+}
+
+function releaseStuckPointer() {
+  if (!activePointerDown.value) return
+  activePointerDown.value = false
+  activeTouchId.value = null
+  if (isPinching.value) {
+    emitPinchTouch('up', lastPointerPos.x, lastPointerPos.y)
+    isPinching.value = false
+    pinchPoint.value = null
+  } else {
+    emit('control', {
+      type: 'touch',
+      action: 'up',
+      x: lastPointerPos.x,
+      y: lastPointerPos.y,
+      pointerId: POINTER_PRIMARY,
+      buttons: 0
+    })
+  }
+}
+
+function clearWheelPinchTimers() {
+  while (wheelPinchTimers.length > 0) {
+    const id = wheelPinchTimers.pop()
+    if (id !== undefined) clearTimeout(id)
+  }
+  wheelPinching = false
 }
 
 function onContextMenu(e: MouseEvent) {
@@ -213,12 +246,14 @@ function onWheel(e: WheelEvent) {
     const endOff = zoomIn ? 0.24 : 0.08
 
     emitPinchTouch('down', 0.5 + startOff, 0.5 + startOff)
-    window.setTimeout(() => emitPinchTouch('move', 0.5 + midOff, 0.5 + midOff), 25)
-    window.setTimeout(() => emitPinchTouch('move', 0.5 + endOff, 0.5 + endOff), 50)
-    window.setTimeout(() => {
-      emitPinchTouch('up', 0.5 + endOff, 0.5 + endOff)
-      wheelPinching = false
-    }, 75)
+    wheelPinchTimers.push(
+      window.setTimeout(() => emitPinchTouch('move', 0.5 + midOff, 0.5 + midOff), 25),
+      window.setTimeout(() => emitPinchTouch('move', 0.5 + endOff, 0.5 + endOff), 50),
+      window.setTimeout(() => {
+        emitPinchTouch('up', 0.5 + endOff, 0.5 + endOff)
+        clearWheelPinchTimers()
+      }, 75)
+    )
     return
   }
 
@@ -349,6 +384,7 @@ watch(effectiveDecoderKind, () => {
 
 onMounted(() => {
   setupDecoder()
+  window.addEventListener('blur', releaseStuckPointer)
   fpsTimer = window.setInterval(() => {
     emit('fps-update', frameCounter)
     frameCounter = 0
@@ -356,6 +392,9 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  window.removeEventListener('blur', releaseStuckPointer)
+  clearWheelPinchTimers()
+  releaseStuckPointer()
   if (fpsTimer !== null) {
     clearInterval(fpsTimer)
   }
@@ -397,6 +436,7 @@ defineExpose({ feedVideoPacket, onSessionResize })
       @pointermove="onPointerMove"
       @pointerup="onPointerUp"
       @pointercancel="onPointerUp"
+      @lostpointercapture="releaseStuckPointer"
       @contextmenu="onContextMenu"
       @wheel="onWheel"
     >

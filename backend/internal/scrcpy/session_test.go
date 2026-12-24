@@ -163,3 +163,33 @@ func TestSessionRemoveTOCTOU(t *testing.T) {
 	}
 }
 
+func TestSessionManagerCloseAll(t *testing.T) {
+	mgr := NewSessionManager(nil, "", StreamParams{MaxSize: 1080, BitRate: 4000000, MaxFPS: 60})
+	c := &Client{Send: make(chan OutgoingMessage, 4)}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		<-ctx.Done()
+		close(done)
+	}()
+	sess := &Session{
+		serial:       "dev-close-all",
+		clients:      map[*Client]struct{}{c: {}},
+		streamCancel: cancel,
+		streamDone:   done,
+	}
+	mgr.sessions["dev-close-all"] = sess
+
+	mgr.CloseAll()
+
+	if !sess.closed {
+		t.Fatalf("expected session to be marked closed by CloseAll")
+	}
+	if len(mgr.sessions) != 0 {
+		t.Fatalf("expected sessions map to be empty after CloseAll, got %d", len(mgr.sessions))
+	}
+	if _, ok := <-c.Send; ok {
+		t.Fatalf("expected client Send channel to be closed by CloseAll")
+	}
+}
+

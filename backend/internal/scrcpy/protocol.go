@@ -281,6 +281,15 @@ func ReadDeviceMessage(r io.Reader) (DeviceMessage, error) {
 }
 
 func clampFloat(v, minVal, maxVal float32) float32 {
+	if math.IsNaN(float64(v)) {
+		if minVal > 0 {
+			return minVal
+		}
+		if maxVal < 0 {
+			return maxVal
+		}
+		return 0
+	}
 	if v < minVal {
 		return minVal
 	}

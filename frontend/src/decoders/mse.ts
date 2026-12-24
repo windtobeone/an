@@ -1,5 +1,5 @@
 import JMuxer from 'jmuxer'
-import type { VideoDecoderAdapter } from './types'
+import type { DecoderCallbacks, VideoDecoderAdapter } from './types'
 
 export class MSEDecoderAdapter implements VideoDecoderAdapter {
   readonly kind = 'mse' as const
@@ -12,11 +12,7 @@ export class MSEDecoderAdapter implements VideoDecoderAdapter {
   private onError?: (err: string) => void
   private onRequestKeyframe?: () => void
 
-  constructor(callbacks?: {
-    onFrameDecoded?: () => void
-    onError?: (err: string) => void
-    onRequestKeyframe?: () => void
-  }) {
+  constructor(callbacks?: DecoderCallbacks) {
     this.onFrameDecoded = callbacks?.onFrameDecoded
     this.onError = callbacks?.onError
     this.onRequestKeyframe = callbacks?.onRequestKeyframe

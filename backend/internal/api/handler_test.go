@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -21,11 +22,16 @@ import (
 
 type fakeADB struct {
 	devices        []adb.Device
+	versionErr     error
+	installErr     error
 	lastInstall    string
 	lastPushRemote string
 }
 
 func (f *fakeADB) Version(context.Context) (string, error) {
+	if f.versionErr != nil {
+		return "", f.versionErr
+	}
 	return "Android Debug Bridge version 1.0.41", nil
 }
 
@@ -55,6 +61,9 @@ func (f *fakeADB) Screencap(context.Context, string) ([]byte, error) {
 
 func (f *fakeADB) InstallAPK(_ context.Context, _ string, localAPKPath string) (string, error) {
 	f.lastInstall = localAPKPath
+	if f.installErr != nil {
+		return "", errors.New("adb install failed for " + localAPKPath + ": " + f.installErr.Error())
+	}
 	return "Success", nil
 }
 
@@ -477,6 +486,46 @@ func TestStaticServingHygieneHeadersAndTLSAsk(t *testing.T) {
 		if tRec.Code != tc.want {
 			t.Fatalf("tls-ask remote=%s domain=%s: got %d, want %d", tc.remote, tc.domain, tRec.Code, tc.want)
 		}
+	}
+}
+
+func TestHealthDegradedAndSanitizedUploadErrors(t *testing.T) {
+	cfg := config.Config{
+		AuthToken: "test-super-secret-token-123456",
+	}
+	fake := &fakeADB{
+		versionErr: errors.New("adb daemon unreachable"),
+		installErr: errors.New("INSTALL_FAILED_OLDER_SDK"),
+	}
+	srv := NewHandler(cfg, fake, scrcpy.NewSessionManager(nil, "", scrcpy.StreamParams{})).Routes()
+
+	// Unauthenticated health returns 503 degraded without leaking internal error details
+	req := httptest.NewRequest(http.MethodGet, "/api/health", nil)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when ADB unhealthy, got %d", rec.Code)
+	}
+	if strings.Contains(rec.Body.String(), "adb daemon unreachable") || !strings.Contains(rec.Body.String(), `"degraded"`) {
+		t.Fatalf("unexpected unauth degraded health body: %s", rec.Body.String())
+	}
+
+	// Failed install sanitizes internal /tmp/awd-upload-* path from error response
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	fw, _ := mw.CreateFormFile("file", "broken.apk")
+	_, _ = fw.Write([]byte("not-an-apk"))
+	_ = mw.Close()
+	req = httptest.NewRequest(http.MethodPost, "/api/devices/abc123/install", &body)
+	req.Header.Set("Authorization", "Bearer "+cfg.AuthToken)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 on failed install, got %d", rec.Code)
+	}
+	if strings.Contains(rec.Body.String(), "awd-upload-") || !strings.Contains(rec.Body.String(), "broken.apk") {
+		t.Fatalf("upload error leaked temp path or dropped filename: %s", rec.Body.String())
 	}
 }
 

@@ -5,6 +5,7 @@ import LogcatPanel from './components/LogcatPanel.vue'
 import LoginGate from './components/LoginGate.vue'
 import StreamStage from './components/StreamStage.vue'
 import { canUseWebCodecs, type DecoderKind } from './decoders/types'
+import { fetchJSON } from './utils/http'
 import {
   WS_FLAG_CONFIG,
   WS_FLAG_KEYFRAME,
@@ -37,13 +38,27 @@ const autoSyncClipboard = ref(window.isSecureContext)
 const uploading = ref(false)
 const showLogcat = ref(false)
 const showSettings = ref(false)
-const theme = ref<'light' | 'dark'>(
-  localStorage.getItem('awd-theme') === 'dark' ? 'dark' : 'light'
-)
+function readStoredTheme(): 'light' | 'dark' {
+  try {
+    return localStorage.getItem('awd-theme') === 'dark' ? 'dark' : 'light'
+  } catch {
+    return 'light'
+  }
+}
+
+function saveStoredTheme(t: 'light' | 'dark') {
+  try {
+    localStorage.setItem('awd-theme', t)
+  } catch {
+    // Ignore storage errors in restricted browser modes
+  }
+}
+
+const theme = ref<'light' | 'dark'>(readStoredTheme())
 
 function applyTheme(t: 'light' | 'dark') {
   document.documentElement.setAttribute('data-theme', t)
-  localStorage.setItem('awd-theme', t)
+  saveStoredTheme(t)
 }
 
 function toggleTheme() {
@@ -68,6 +83,7 @@ let manualStop = false
 let reconnectAttempts = 0
 let reconnectTimer: number | null = null
 let noticeTimer: number | null = null
+let refreshSeq = 0
 
 const isStreaming = computed(() => streamState.value === 'streaming' || streamState.value === 'connecting')
 const selectedDevice = computed(() => devices.value.find((d) => d.serial === selectedSerial.value) ?? null)
@@ -119,9 +135,8 @@ function handleUnauthorized() {
 
 async function checkAuthStatus() {
   try {
-    const res = await fetch('/api/auth/status')
-    if (res.ok) {
-      const data = (await res.json()) as AuthStatusResponse
+    const { ok, data } = await fetchJSON<AuthStatusResponse>('/api/auth/status')
+    if (ok && data) {
       authRequired.value = data.authRequired
       authenticated.value = data.authenticated
     }
@@ -148,34 +163,44 @@ async function logout() {
 
 async function fetchHealth() {
   try {
-    const res = await fetch('/api/health')
-    if (res.ok) {
-      health.value = (await res.json()) as HealthResponse
+    const { data } = await fetchJSON<HealthResponse>('/api/health')
+    if (data) {
+      health.value = data
     }
   } catch {
     // ignore transient health error
   }
 }
 
-async function refreshDevices() {
-  errorMsg.value = ''
+async function refreshDevices(opts?: { silent?: boolean; preserveSelection?: boolean }) {
+  const seq = ++refreshSeq
+  if (!opts?.silent) {
+    errorMsg.value = ''
+  }
   try {
-    const res = await fetch('/api/devices')
-    if (res.status === 401) {
+    const { status, ok, data, errorText } = await fetchJSON<{ devices?: AdbDevice[]; error?: string }>('/api/devices')
+    if (seq !== refreshSeq) return
+    if (status === 401) {
       handleUnauthorized()
       return
     }
-    const data = (await res.json()) as { devices?: AdbDevice[]; error?: string }
-    if (!res.ok) {
-      throw new Error(data.error || '获取设备列表失败')
+    if (!ok) {
+      throw new Error(errorText || '获取设备列表失败')
     }
-    devices.value = data.devices ?? []
-    if (devices.value.length > 0 && !devices.value.some((d) => d.serial === selectedSerial.value)) {
+    devices.value = data?.devices ?? []
+    if (
+      !opts?.preserveSelection &&
+      devices.value.length > 0 &&
+      !devices.value.some((d) => d.serial === selectedSerial.value)
+    ) {
       const ready = devices.value.find((d) => d.state === 'device')
       selectedSerial.value = (ready ?? devices.value[0]).serial
     }
   } catch (err) {
-    errorMsg.value = err instanceof Error ? err.message : String(err)
+    if (seq !== refreshSeq) return
+    if (!opts?.silent) {
+      errorMsg.value = err instanceof Error ? err.message : String(err)
+    }
   }
 }
 
@@ -185,22 +210,56 @@ async function connectWireless() {
   errorMsg.value = ''
   notice.value = ''
   try {
-    const res = await fetch('/api/devices/connect', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ address: addr })
-    })
-    if (res.status === 401) {
+    const { status, ok, data, errorText } = await fetchJSON<{ message?: string; error?: string }>(
+      '/api/devices/connect',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ address: addr })
+      }
+    )
+    if (status === 401) {
       handleUnauthorized()
       return
     }
-    const data = (await res.json()) as { message?: string; error?: string }
-    if (!res.ok) {
-      throw new Error(data.error || '无线连接失败')
+    if (!ok) {
+      throw new Error(errorText || '无线连接失败')
     }
-    notice.value = data.message || `已连接 ${addr}`
+    notice.value = data?.message || `已连接 ${addr}`
     await refreshDevices()
     selectedSerial.value = addr
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : String(err)
+  }
+}
+
+async function disconnectWireless(target?: string) {
+  const addr = (target ?? selectedDevice.value?.serial ?? wirelessAddr.value).trim()
+  if (!addr) return
+  errorMsg.value = ''
+  notice.value = ''
+  try {
+    const { status, ok, data, errorText } = await fetchJSON<{ message?: string; error?: string }>(
+      '/api/devices/disconnect',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ address: addr })
+      }
+    )
+    if (status === 401) {
+      handleUnauthorized()
+      return
+    }
+    if (!ok) {
+      throw new Error(errorText || '断开无线设备失败')
+    }
+    if (selectedSerial.value === addr) {
+      stopStream()
+      selectedSerial.value = ''
+    }
+    notice.value = data?.message || `已断开 ${addr}`
+    await refreshDevices()
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : String(err)
   }
@@ -211,20 +270,22 @@ async function enableTCPIP() {
   errorMsg.value = ''
   notice.value = ''
   try {
-    const res = await fetch(`/api/devices/${encodeURIComponent(selectedSerial.value)}/tcpip`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ port: 5555 })
-    })
-    if (res.status === 401) {
+    const { status, ok, data, errorText } = await fetchJSON<{ ip?: string; port?: number; error?: string }>(
+      `/api/devices/${encodeURIComponent(selectedSerial.value)}/tcpip`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ port: 5555 })
+      }
+    )
+    if (status === 401) {
       handleUnauthorized()
       return
     }
-    const data = (await res.json()) as { ip?: string; port?: number; error?: string }
-    if (!res.ok) {
-      throw new Error(data.error || '开启 TCP/IP 调试失败')
+    if (!ok) {
+      throw new Error(errorText || '开启 TCP/IP 调试失败')
     }
-    if (data.ip) {
+    if (data?.ip) {
       wirelessAddr.value = `${data.ip}:${data.port ?? 5555}`
       notice.value = `已开启 TCP/IP 5555，设备 Wi-Fi IP: ${wirelessAddr.value}`
     } else {
@@ -270,7 +331,7 @@ function scheduleReconnect(reason: string) {
       isReconnecting.value = false
       return
     }
-    await refreshDevices()
+    await refreshDevices({ silent: true, preserveSelection: true })
     const online = devices.value.some(
       (d) => d.serial === selectedSerial.value && d.state === 'device'
     )
@@ -305,7 +366,12 @@ function startStream() {
 
   ws.onmessage = (ev) => {
     if (typeof ev.data === 'string') {
-      const msg = JSON.parse(ev.data) as ServerTextEvent
+      let msg: ServerTextEvent
+      try {
+        msg = JSON.parse(ev.data) as ServerTextEvent
+      } catch {
+        return
+      }
       if (msg.type === 'session') {
         deviceName.value = msg.deviceName
         width.value = msg.width
@@ -422,21 +488,23 @@ async function handleFileUpload(file: File) {
     const form = new FormData()
     form.append('file', file)
     const endpoint = isApk ? 'install' : 'push'
-    const res = await fetch(`/api/devices/${encodeURIComponent(selectedSerial.value)}/${endpoint}`, {
-      method: 'POST',
-      body: form
-    })
-    if (res.status === 401) {
+    const { status, ok, data, errorText } = await fetchJSON<{ output?: string; remotePath?: string; error?: string }>(
+      `/api/devices/${encodeURIComponent(selectedSerial.value)}/${endpoint}`,
+      {
+        method: 'POST',
+        body: form
+      }
+    )
+    if (status === 401) {
       handleUnauthorized()
       return
     }
-    const data = (await res.json()) as { output?: string; remotePath?: string; error?: string }
-    if (!res.ok) {
-      throw new Error(data.error || '文件操作失败')
+    if (!ok) {
+      throw new Error(errorText || '文件操作失败')
     }
     notice.value = isApk
-      ? `APK 安装完成 (${file.name}): ${data.output || 'Success'}`
-      : `文件已推送到 ${data.remotePath}`
+      ? `APK 安装完成 (${file.name}): ${data?.output || 'Success'}`
+      : `文件已推送到 ${data?.remotePath}`
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : String(err)
   } finally {
@@ -490,7 +558,7 @@ onBeforeUnmount(() => {
             {{ d.model || d.serial }} ({{ d.serial }}) [{{ d.state }}]
           </option>
         </select>
-        <button @click="refreshDevices">刷新</button>
+        <button @click="refreshDevices()">刷新</button>
 
         <div ref="settingsWrapRef" class="settings-wrap">
           <button
@@ -519,6 +587,13 @@ onBeforeUnmount(() => {
                 @click="enableTCPIP"
               >
                 将当前 USB 设备切为无线 5555
+              </button>
+              <button
+                v-if="selectedDevice && selectedDevice.transport === 'tcp'"
+                class="full-btn btn-danger-outline"
+                @click="disconnectWireless(selectedDevice.serial)"
+              >
+                断开当前无线设备 ({{ selectedDevice.serial }})
               </button>
             </div>
 
@@ -790,6 +865,15 @@ button:disabled {
 
 .btn-stop:hover:not(:disabled) {
   background: #b91c1c;
+}
+
+.btn-danger-outline {
+  border-color: rgba(239, 68, 68, 0.55);
+  color: var(--log-err);
+}
+
+.btn-danger-outline:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.12);
 }
 
 .settings-wrap {

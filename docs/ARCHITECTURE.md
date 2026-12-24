@@ -58,16 +58,19 @@
 │       ├── api/
 │       │   ├── auth.go          # AUTH_TOKEN 认证、HMAC Cookie、防暴力破解限流与 Origin 校验
 │       │   ├── validation.go    # 设备序列号与无线 ADB 目标校验（防 SSRF / 选项注入）
+│       │   ├── static.go        # 安全响应头、os.DirFS 静态资源托管与 Caddy TLS 内部门禁
 │       │   ├── handler.go       # REST API 与 WebSocket 网关处理器
-│       │   └── handler_test.go  # API、鉴权、SSRF 与协议端到端单元测试
+│       │   └── handler_test.go  # API、鉴权、SSRF、静态卫生与协议端到端单元测试
 │       ├── config/
-│       │   └── config.go        # 环境变量配置加载
+│       │   └── config.go        # 环境变量配置加载与 Fail-Closed 校验
 │       ├── adb/
 │       │   └── manager.go       # ADB 命令封装（设备发现、无线连接、push、forward、截图）
 │       └── scrcpy/
 │           ├── protocol.go      # scrcpy v5.0.1 线协议常量、帧头解析与控制指令序列化
 │           ├── protocol_test.go # 二进制协议编解码单元测试
-│           └── session.go       # 单设备 scrcpy-server 进程与双 Socket 会话管理
+│           ├── session.go       # SessionManager 与单设备 scrcpy-server 生命周期/优雅关闭
+│           ├── session_control.go # 客户端键鼠/剪贴板/配置指令分发与视频帧背压广播
+│           └── session_test.go  # 会话并发、背压恢复、参数钳制与关闭单元测试
 ├── frontend/
 │   ├── package.json
 │   ├── tsconfig.json
@@ -81,18 +84,24 @@
 │   │   │   ├── protocol.ts      # 与后端严格对齐的 REST/WS 契约类型
 │   │   │   └── jmuxer.d.ts      # JMuxer TypeScript 类型声明
 │   │   ├── decoders/
-│   │   │   ├── types.ts         # 解码器统一接口
+│   │   │   ├── types.ts         # 解码器统一接口与公共回调定义
 │   │   │   ├── sps.ts           # H.264 Annex-B SPS 解析器（提取 avc1.PPCCLL）
+│   │   │   ├── sps.test.ts      # Annex-B / SPS 解析 Vitest 单元测试
 │   │   │   ├── webcodecs.ts     # WebCodecs VideoDecoder 硬件解码器
 │   │   │   └── mse.ts           # JMuxer fMP4 MSE 降级解码器
 │   │   ├── utils/
-│   │   │   └── inputMapper.ts   # 浏览器键鼠事件到 Android KeyCode / Touch 映射
+│   │   │   ├── http.ts          # 兼容非 JSON 代理错误页的安全 fetchJSON 封装
+│   │   │   ├── http.test.ts     # HTTP 响应解析 Vitest 单元测试
+│   │   │   ├── inputMapper.ts   # 浏览器键鼠事件到 Android KeyCode / Touch 映射
+│   │   │   └── inputMapper.test.ts # 键鼠映射与坐标归一化 Vitest 单元测试
 │   │   └── components/
 │   │       ├── LoginGate.vue    # 访问令牌解锁页（HttpOnly Cookie 会话，不落 localStorage）
 │   │       ├── StreamStage.vue  # 投屏画布、拖拽上传、粘贴捕获、中央引导与贴边物理键舞台
 │   │       ├── DeviceDock.vue   # 紧邻手机画布的竖排图标物理快捷键条
 │   │       ├── DeviceToolbar.vue# 右侧调试工具栏（APK/文件推送、双向剪贴板与快捷键说明）
 │   │       └── LogcatPanel.vue  # 实时 Logcat 日志查看、过滤与导出抽屉
+├── .github/workflows/
+│   └── ci.yml                   # GitHub Actions CI（Go vet/race 测试、前端 Vitest/构建、Docker 构建）
 ├── deploy/
 │   ├── Caddyfile                # Caddy 内网自签 HTTPS + HTTP 反向代理配置
 │   ├── Dockerfile               # 多阶段构建（Node -> Go -> Alpine + android-tools + scrcpy-server）
@@ -178,7 +187,7 @@
 
 | 方法与路径 | 说明 | 请求体 / 查询参数 | 响应结构 (`application/json`) |
 | :--- | :--- | :--- | :--- |
-| `GET /api/health` | 健康检查（免鉴权；已登录时附带 ADB 详情） | 无 | `{"status":"ok","scrcpyVersion":"5.0.1"}`（已认证时额外返回 `adbVersion`/`adbSocket`） |
+| `GET /api/health` | 健康检查（免鉴权；探测 ADB 存活，异常返回 `503`；已登录时附带 ADB 详情） | 无 | 正常 `200` `{"status":"ok","scrcpyVersion":"5.0.1"}` / ADB 异常 `503` `{"status":"degraded","scrcpyVersion":"5.0.1"}`（已认证时额外返回 `adbVersion`/`adbSocket`） |
 | `GET /api/auth/status` | 查询当前鉴权模式与登录态（免鉴权） | 无 | `{"authRequired":true,"authenticated":false}` |
 | `POST /api/auth/login` | 校验 `AUTH_TOKEN` 并签发 `HttpOnly` 会话 Cookie（按 IP 限流） | `{"token":"..."}` | `{"ok":true}`（失败返回 `401` / 触发限流返回 `429`） |
 | `POST /api/auth/logout` | 清除 `awd_session` 会话 Cookie | 无 | `{"ok":true}` |
@@ -197,7 +206,7 @@
 - **登录暴力破解防护**：按真实客户端 IP 限流（5 分钟窗口最多 10 次失败，有界内存容量 1024 条目 + TTL 淘汰）；解析 `X-Forwarded-For` 时从右向左仅剥离 `TRUSTED_PROXY_CIDRS` 内可信代理。
 - **严格 WebSocket `CheckOrigin`**：拒绝非同源 `Origin`（仅允许与当前请求 `Host` 同源或显式列入 `ALLOWED_ORIGINS`），彻底阻断跨站 WebSocket 劫持（CSWSH）。
 - **防 SSRF 与 CLI 选项注入**：`/api/devices/connect` 与 `disconnect` 强制 `host:port` 格式、禁止前导 `-` 及控制字符；`connect` 解析目标 IP（含 IPv4-mapped IPv6 `Unmap`），拦截回环（`127.0.0.0/8`、`::1`）、链路本地/云元数据（`169.254.0.0/16`、`fe80::/10`）、组播/未指定地址及 `localhost`/`host.docker.internal`，默认仅放行私网 LAN + Tailscale CGNAT + IPv6 ULA（可通过 `ADB_CONNECT_ALLOW_CIDRS` 自定义）。
-- **并发与输入边界限流**：上传接口并发上限 `2`（落盘前先校验 `.apk` 后缀与安全文件名，拒绝 `..` 及 Header 特殊字符）；Logcat WebSocket 并发上限 `8`；活跃 `scrcpy` 设备会话上限 `16`；流参数强制钳制在安全区间（`maxSize: 240..2560`、`bitRate: 250000..20000000`、`maxFps: 1..120`、`tcpip port: 1024..65535`）。
+- **并发、错误脱敏与优雅关闭**：上传接口并发上限 `2`（落盘前先校验 `.apk` 后缀与安全文件名，拒绝 `..` 及 Header 特殊字符；错误响应隐藏服务端临时文件路径 `/tmp/awd-upload-*`）；Logcat WebSocket 并发上限 `8`；活跃 `scrcpy` 设备会话上限 `16`；流参数强制钳制在安全区间（`maxSize: 240..2560`、`bitRate: 250000..20000000`、`maxFps: 1..120`、`tcpip port: 1024..65535`）；服务收到 `SIGINT`/`SIGTERM` 时先调用 `sessions.CloseAll()` 清理所有设备 `scrcpy-server` 子进程与客户端连接，再优雅退出 HTTP 服务。
 - **HTTP 安全响应头与静态资源卫生**：所有响应统一注入 `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer` 与严格 `Content-Security-Policy`（`default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' ws: wss:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'`）。静态托管基于 `os.DirFS` 约束目录边界：点文件（`/.env`、`/.git/*`）、敏感后缀（`.map`/`.pem`/`.key`/`.db` 等）、`/stats.json` 以及不存在的 `/assets/*` 均直接返回 `404`（不走 SPA 回退）；已存在的哈希资源 `/assets/*` 返回 `Cache-Control: public, max-age=31536000, immutable` 与强 `ETag`（支持 `304 Not Modified` 并保留安全头与缓存头）。
 - **Caddy On-Demand TLS 内部鉴权门禁**：后端暴露内部接口 `GET /internal/tls-ask?domain=<host>`，仅允许回环或 `TRUSTED_PROXY_CIDRS` 内可信代理访问，仅放行 `localhost`、私网 LAN / Tailscale (`100.64.0.0/10`) / IPv6 ULA IP 及 `TLS_ALLOWED_HOSTS` 白名单域名；Caddy 在公网入口拦截 `/internal/*` 直接返回 `404`，防止被任意域名滥用触发无限自签证书签发。
 
@@ -339,7 +348,7 @@
 
 ### 5.6 前端工作台布局规范
 
-- **极简单行顶栏**：顶栏仅保留品牌状态徽章、设备选择器与刷新、“连接与画质”设置浮层按钮（收纳无线 ADB、分辨率/码率/FPS、解码器与断线重连开关）、Logcat 开关以及“开始/停止投屏”主按钮，防止窄屏折行。
+- **极简单行顶栏**：顶栏仅保留品牌状态徽章、设备选择器与刷新、“连接与画质”设置浮层按钮（收纳无线 ADB 连接/一键断开、USB 切无线 5555、分辨率/码率/FPS、解码器与断线重连开关）、Logcat 开关以及“开始/停止投屏”主按钮，防止窄屏折行。
 - **贴边物理快捷键条 + 零溢出右侧栏**：将 12 项系统导航与硬件快捷按键收敛为紧邻手机框右侧的单列大号图标 Dock（`DeviceDock.vue`，按钮 `42×38px` / `19px` 图标，增强浅深主题对比度），右侧边栏专注文本发送、双向剪贴板及 APK/文件上传，操作提示收纳进可切换的“?”说明浮层，确保 1080p 屏幕内无垂直溢出滚动条。
 - **中央一键开播与悬浮 Toast**：未投屏状态下在手机中央引导卡片直接提供“开始投屏”入口；成功/错误提示采用右上角悬浮 Toast，不推挤主画布产生布局抖动。
 - **浅色 / 柔和深色双主题切换**：基于全局 CSS 变量（`data-theme="light" | "dark"`，写入 `localStorage` 持久化），默认采用通透高对比浅灰白工作台（带微点阵舞台背景与深色拟真手机边框），顶栏提供一键切换至提亮版 Slate 蓝灰深色主题。

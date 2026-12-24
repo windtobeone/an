@@ -120,7 +120,7 @@ function exportLogs() {
   a.href = url
   a.download = `logcat-${props.serial || 'device'}-${Date.now()}.log`
   a.click()
-  URL.revokeObjectURL(url)
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
 function lineClass(line: string): string {
