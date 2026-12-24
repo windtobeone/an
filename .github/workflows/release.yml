@@ -1,0 +1,245 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag (e.g. v1.0.0) to publish GitHub Release + GHCR version & latest. Leave blank to push GHCR :latest only."
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  SCRCPY_VERSION: v5.0.1
+  SCRCPY_SHA256: 764eb6f79811d5211fe9df341120882ba9994c7a61b897d7bf3fb662e53bc536
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      publish_release: ${{ steps.meta.outputs.publish_release }}
+      image_name: ${{ steps.meta.outputs.image_name }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "push" ]; then
+            VERSION="${{ github.ref_name }}"
+          else
+            VERSION="${{ inputs.version }}"
+          fi
+
+          if [ -n "$VERSION" ]; then
+            if ! [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+              echo "Invalid version tag: '$VERSION' (expected format like v1.0.0)" >&2
+              exit 1
+            fi
+            PUBLISH_RELEASE="true"
+            if [[ "$VERSION" == *-* ]]; then
+              IS_PRERELEASE="true"
+            else
+              IS_PRERELEASE="false"
+            fi
+          else
+            PUBLISH_RELEASE="false"
+            IS_PRERELEASE="false"
+          fi
+
+          IMAGE_NAME="ghcr.io/$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')"
+          {
+            echo "version=${VERSION}"
+            echo "publish_release=${PUBLISH_RELEASE}"
+            echo "image_name=${IMAGE_NAME}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+          cache-dependency-path: backend/go.sum
+
+      - name: Backend vet and race tests
+        working-directory: backend
+        run: |
+          go vet ./...
+          go test -race -v ./...
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Frontend test and build
+        working-directory: frontend
+        run: |
+          npm ci --no-audit --no-fund
+          npm test
+          npm run build
+
+      - name: Validate deploy scripts
+        run: bash -n deploy/install.sh
+
+  docker:
+    runs-on: ubuntu-latest
+    needs: verify
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute Docker tags
+        id: tags
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMAGE="${{ needs.verify.outputs.image_name }}"
+          VERSION="${{ needs.verify.outputs.version }}"
+          IS_PRE="${{ needs.verify.outputs.is_prerelease }}"
+          SHORT_SHA="${GITHUB_SHA::7}"
+
+          TAGS="${IMAGE}:sha-${SHORT_SHA}"
+          if [ -n "$VERSION" ]; then
+            TAGS="${TAGS},${IMAGE}:${VERSION}"
+            if [ "$IS_PRE" = "false" ]; then
+              MINOR="$(echo "$VERSION" | sed -E 's/^(v[0-9]+\.[0-9]+)\..*/\1/')"
+              TAGS="${TAGS},${IMAGE}:${MINOR},${IMAGE}:latest"
+            fi
+          else
+            TAGS="${TAGS},${IMAGE}:latest"
+          fi
+          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push multi-arch Docker image (amd64 + arm64)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.tags.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ needs.verify.outputs.version || 'latest' }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  release-host:
+    runs-on: ubuntu-latest
+    needs: verify
+    if: needs.verify.outputs.publish_release == 'true'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+          cache-dependency-path: backend/go.sum
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build frontend and embed into Go backend
+        run: |
+          set -euo pipefail
+          (cd frontend && npm ci --no-audit --no-fund && npm run build)
+          rm -rf backend/internal/webui/dist
+          mkdir -p backend/internal/webui/dist
+          cp -r frontend/dist/. backend/internal/webui/dist/
+
+      - name: Fetch and verify scrcpy-server
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/awd-release-deps
+          curl -fsSL -o /tmp/awd-release-deps/scrcpy-server.jar \
+            "https://github.com/Genymobile/scrcpy/releases/download/${SCRCPY_VERSION}/scrcpy-server-${SCRCPY_VERSION}"
+          echo "${SCRCPY_SHA256}  /tmp/awd-release-deps/scrcpy-server.jar" | sha256sum -c -
+
+      - name: Cross-compile host release tarballs (amd64 + arm64)
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist-release
+          for ARCH in amd64 arm64; do
+            STAGE="/tmp/awd-stage-${ARCH}"
+            rm -rf "$STAGE"
+            mkdir -p "$STAGE"
+            (
+              cd backend
+              CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" go build \
+                -trimpath -ldflags="-s -w" \
+                -o "${STAGE}/android-web-debugger" ./cmd/server
+            )
+            cp /tmp/awd-release-deps/scrcpy-server.jar "${STAGE}/scrcpy-server.jar"
+            cp deploy/Caddyfile.host "${STAGE}/Caddyfile.host"
+            cp deploy/systemd/android-web-debugger.service "${STAGE}/android-web-debugger.service"
+            chmod 0755 "${STAGE}/android-web-debugger"
+            chmod 0644 "${STAGE}/scrcpy-server.jar" "${STAGE}/Caddyfile.host" "${STAGE}/android-web-debugger.service"
+            tar -czf "dist-release/android-web-debugger_${VERSION}_linux_${ARCH}.tar.gz" -C "$STAGE" .
+          done
+
+          cp deploy/install.sh dist-release/install.sh
+          cp deploy/docker-compose.prod.yml dist-release/docker-compose.prod.yml
+          cp deploy/Caddyfile dist-release/Caddyfile
+          cp deploy/Caddyfile.host dist-release/Caddyfile.host
+          chmod 0755 dist-release/install.sh
+
+          (
+            cd dist-release
+            sha256sum \
+              "android-web-debugger_${VERSION}_linux_amd64.tar.gz" \
+              "android-web-debugger_${VERSION}_linux_arm64.tar.gz" \
+              install.sh \
+              docker-compose.prod.yml \
+              Caddyfile \
+              Caddyfile.host > SHA256SUMS.txt
+          )
+          cat dist-release/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          IS_PRE: ${{ needs.verify.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            gh release upload "$VERSION" dist-release/* --clobber
+          else
+            PRE_FLAG=""
+            if [ "$IS_PRE" = "true" ]; then
+              PRE_FLAG="--prerelease"
+            fi
+            gh release create "$VERSION" dist-release/* \
+              --target "$GITHUB_SHA" \
+              --title "$VERSION" \
+              --generate-notes \
+              $PRE_FLAG
+          fi

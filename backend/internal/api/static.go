@@ -8,8 +8,11 @@ import (
 	"net/netip"
 	"os"
 	"path"
+	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/local/android-web-debugger/internal/webui"
 )
 
 const contentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' ws: wss:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
@@ -107,12 +110,11 @@ func (h *Handler) handleStatic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	staticDir := h.cfg.StaticDir
-	if staticDir == "" {
-		writeError(w, http.StatusNotFound, "static assets not configured")
+	staticFS := h.resolveStaticFS()
+	if staticFS == nil {
+		writeError(w, http.StatusNotFound, "frontend build not found")
 		return
 	}
-	staticFS := os.DirFS(staticDir)
 
 	relPath := strings.TrimPrefix(cleanSlashPath, "/")
 	if relPath == "" {
@@ -153,6 +155,18 @@ func (h *Handler) handleStatic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	serveStaticFile(w, r, indexFile, info, "index.html")
+}
+
+func (h *Handler) resolveStaticFS() fs.FS {
+	if h.cfg.StaticDir != "" {
+		if info, err := os.Stat(filepath.Join(h.cfg.StaticDir, "index.html")); err == nil && !info.IsDir() {
+			return os.DirFS(h.cfg.StaticDir)
+		}
+	}
+	if embedded, ok := webui.DistFS(); ok {
+		return embedded
+	}
+	return nil
 }
 
 func isBlockedStaticPath(rawPath, cleanSlashPath string) bool {
@@ -196,3 +210,4 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, f fs.File, info fs.
 	}
 	http.ServeContent(w, r, info.Name(), modTime, rs)
 }
+

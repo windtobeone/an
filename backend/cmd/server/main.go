@@ -50,8 +50,9 @@ func main() {
 	})
 	handler := api.NewHandler(cfg, adbMgr, sessions)
 
+	listenAddr := cfg.EffectiveListenAddr()
 	srv := &http.Server{
-		Addr:              ":" + cfg.Port,
+		Addr:              listenAddr,
 		Handler:           handler.Routes(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
@@ -59,8 +60,13 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	staticDesc := cfg.StaticDir
+	if staticDesc == "" {
+		staticDesc = "embedded"
+	}
+
 	go func() {
-		log.Printf("[server] listening on :%s (adbSocket=%s, staticDir=%s)", cfg.Port, adbMgr.SocketAddress(), cfg.StaticDir)
+		log.Printf("[server] listening on %s (adbSocket=%s, static=%s, scrcpyJar=%s)", listenAddr, adbMgr.SocketAddress(), staticDesc, cfg.ScrcpyServerPath)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("[server] fatal: %v", err)
 		}

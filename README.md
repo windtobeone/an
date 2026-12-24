@@ -2,9 +2,24 @@
 
 轻量级容器化 Android 远程投屏与键鼠调试工作台（Go + Vue 3 + scrcpy v5.0.1 + Caddy），专为无图形界面的 Linux 主机与 VMware 虚拟机开发调试设计。
 
-详细架构与 API 契约请参阅：[docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)。
+详细架构与 API 契约请参阅：[docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)。  
+生产机零源码部署手册（Docker / 宿主机双模式 + GitHub Actions 发版）请参阅：[docs/DEPLOYMENT.md](./docs/DEPLOYMENT.md)。
 
-## 快速开始（Docker Compose）
+## 生产机一键部署（零 Git 拉取，支持 amd64 / arm64）
+
+```bash
+# 模式 A：Docker 全栈一键部署（推荐，内置 Caddy 自签 HTTPS + ADB）
+curl -fsSL https://github.com/windtobeone/an/releases/latest/download/install.sh \
+  | sudo bash -s -- --mode docker
+
+# 模式 B：宿主机原生 systemd 一键部署（默认仅监听 127.0.0.1:8080，配合 Caddy/Nginx/Tailscale Serve）
+curl -fsSL https://github.com/windtobeone/an/releases/latest/download/install.sh \
+  | sudo bash -s -- --mode host
+```
+
+> 离线包安装、国内网络代理前缀、反代配置片段与升级回滚步骤详见 [docs/DEPLOYMENT.md](./docs/DEPLOYMENT.md)。
+
+## 本地开发 / 源码构建（Docker Compose）
 
 ### 1. 手机端准备（以小米 MIUI / HyperOS 为例）
 1. 进入 `设置 -> 我的设备 -> 全部参数与信息`，连续点击 `MIUI/OS 版本` 开启开发者模式。

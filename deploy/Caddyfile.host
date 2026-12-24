@@ -1,0 +1,35 @@
+{
+	auto_https disable_redirects
+	local_certs
+	on_demand_tls {
+		permission http http://127.0.0.1:8080/internal/tls-ask
+	}
+}
+
+http://:18080 {
+	@internal path /internal /internal/*
+	handle @internal {
+		respond 404
+	}
+	handle {
+		reverse_proxy 127.0.0.1:8080 {
+			flush_interval -1
+		}
+	}
+}
+
+https://:18443 {
+	tls internal {
+		on_demand
+	}
+	@internal path /internal /internal/*
+	handle @internal {
+		respond 404
+	}
+	handle {
+		reverse_proxy 127.0.0.1:8080 {
+			flush_interval -1
+		}
+	}
+}
+

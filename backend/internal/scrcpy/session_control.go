@@ -291,3 +291,4 @@ func isASCII(s string) bool {
 	}
 	return true
 }
+

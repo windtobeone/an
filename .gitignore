@@ -1,6 +1,8 @@
 node_modules/
 frontend/node_modules/
 frontend/dist/
+backend/internal/webui/dist/*
+!backend/internal/webui/dist/.gitkeep
 backend/android-web-debugger
 *.log
 .DS_Store

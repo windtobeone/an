@@ -119,3 +119,4 @@ func validateConnectIP(ip netip.Addr, allowCIDRs []netip.Prefix) error {
 	}
 	return nil
 }
+

@@ -49,7 +49,8 @@
 ```text
 /root/an
 ├── docs/
-│   └── ARCHITECTURE.md          # 开发架构与 API 契约文档（本文档）
+│   ├── ARCHITECTURE.md          # 开发架构与 API 契约文档（本文档）
+│   └── DEPLOYMENT.md            # 生产环境双模式（Docker / 宿主机）零源码部署手册
 ├── backend/
 │   ├── go.mod
 │   ├── go.sum
@@ -58,11 +59,13 @@
 │       ├── api/
 │       │   ├── auth.go          # AUTH_TOKEN 认证、HMAC Cookie、防暴力破解限流与 Origin 校验
 │       │   ├── validation.go    # 设备序列号与无线 ADB 目标校验（防 SSRF / 选项注入）
-│       │   ├── static.go        # 安全响应头、os.DirFS 静态资源托管与 Caddy TLS 内部门禁
+│       │   ├── static.go        # 安全响应头、os.DirFS/内嵌前端静态托管与 Caddy TLS 内部门禁
 │       │   ├── handler.go       # REST API 与 WebSocket 网关处理器
 │       │   └── handler_test.go  # API、鉴权、SSRF、静态卫生与协议端到端单元测试
 │       ├── config/
 │       │   └── config.go        # 环境变量配置加载与 Fail-Closed 校验
+│       ├── webui/
+│       │   └── embed.go         # go:embed 内嵌前端构建产物（支持 STATIC_DIR 覆盖）
 │       ├── adb/
 │       │   └── manager.go       # ADB 命令封装（设备发现、无线连接、push、forward、截图）
 │       └── scrcpy/
@@ -101,11 +104,17 @@
 │   │       ├── DeviceToolbar.vue# 右侧调试工具栏（APK/文件推送、双向剪贴板与快捷键说明）
 │   │       └── LogcatPanel.vue  # 实时 Logcat 日志查看、过滤与导出抽屉
 ├── .github/workflows/
-│   └── ci.yml                   # GitHub Actions CI（Go vet/race 测试、前端 Vitest/构建、Docker 构建）
+│   ├── ci.yml                   # GitHub Actions CI（Go vet/race 测试、前端 Vitest/构建、Docker 构建）
+│   └── release.yml              # GitHub Actions 双架构发版（GHCR 多架构镜像 + GitHub Release 发行包）
 ├── deploy/
-│   ├── Caddyfile                # Caddy 内网自签 HTTPS + HTTP 反向代理配置
-│   ├── Dockerfile               # 多阶段构建（Node -> Go -> Alpine + android-tools + scrcpy-server）
-│   └── docker-compose.yml       # 生产/测试编排（debugger + caddy + adb_keys 持久化卷）
+│   ├── Caddyfile                # Docker 模式 Caddy 反向代理配置（上游 debugger:8080）
+│   ├── Caddyfile.host           # 宿主机模式 Caddy 反向代理配置（上游 127.0.0.1:8080）
+│   ├── Dockerfile               # 跨架构多阶段构建（内嵌前端 + 非 Root + scrcpy SHA-256 校验）
+│   ├── docker-compose.yml       # 本地开发/源码构建编排
+│   ├── docker-compose.prod.yml  # 生产零源码编排（直接拉取 GHCR 多架构镜像）
+│   ├── install.sh               # 生产机双模式（docker / host）一键安装、升级与卸载脚本
+│   └── systemd/
+│       └── android-web-debugger.service # 宿主机非 Root systemd 托管服务单元
 └── README.md                    # 快速部署与 VMware/小米调试指南
 ```
 
@@ -307,7 +316,8 @@
 
 | 变量名 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `PORT` | `8080` | Go HTTP/WS 服务监听端口 |
+| `PORT` | `8080` | Go HTTP/WS 服务默认监听端口（当 `LISTEN_ADDR` 未设置时监听 `:<PORT>`） |
+| `LISTEN_ADDR` | 空（宿主机服务默认 `127.0.0.1:8080`） | 显式监听地址（`host:port`），优先于 `PORT`；宿主机模式默认绑定回环地址配合反代使用 |
 | `AUTH_TOKEN` | 必填（>=16 字节） | 访问鉴权口令（未配置且未开启 `ALLOW_UNAUTHENTICATED=true` 时拒绝启动） |
 | `ALLOW_UNAUTHENTICATED` | `false` | 显式设为 `true` 才允许免鉴权模式（仅限隔离本地开发） |
 | `ALLOWED_ORIGINS` | 空 | 逗号分隔的额外 WebSocket/CORS 允许来源白名单（如 `https://adb.example.com`） |
@@ -316,8 +326,8 @@
 | `ADB_CONNECT_ALLOW_CIDRS` | 私网/Tailscale/ULA | 允许 `/api/devices/connect` 连接的目标设备网段白名单 |
 | `ADB_SERVER_SOCKET` | 空 | 如配置 `tcp:host.docker.internal:5037`，则复用宿主机 `adb server` |
 | `ADB_CONNECT_ADDR` | 空 | 启动时自动 `adb connect` 的目标（如 `192.168.1.50:5555`） |
-| `SCRCPY_SERVER_PATH` | `/app/scrcpy-server.jar` | `scrcpy-server` 二进制/JAR 路径 |
-| `STATIC_DIR` | `/app/dist` | 前端构建产物静态目录 |
+| `SCRCPY_SERVER_PATH` | 自动探测（同目录 / `/app` / `/usr/local/share/...`） | `scrcpy-server` 二进制/JAR 路径 |
+| `STATIC_DIR` | 空（默认使用 `go:embed` 内嵌前端） | 可选外部静态目录覆盖路径；若目录存在且含 `index.html` 则优先使用外部目录，否则回退内置前端 |
 | `DEFAULT_MAX_SIZE` | `1080` | 默认画面长边上限（px） |
 | `DEFAULT_BIT_RATE` | `4000000` | 默认码率（bps） |
 | `DEFAULT_MAX_FPS` | `60` | 默认帧率上限 |
@@ -333,7 +343,8 @@
 ### 5.3 容器最小权限与构建供应链策略
 
 - **非 Root 最小权限 USB 直通**：`deploy/docker-compose.yml` 彻底移除 `privileged: true`，以非特权用户 `user: "1000:0"` 运行 `debugger` 容器，启用 `cap_drop: [ALL]` 与 `security_opt: ["no-new-privileges:true"]`，通过 `device_cgroup_rules: ["c 189:* rmw"]` + `/dev/bus/usb:/dev/bus/usb` 精准授权 USB 字符设备访问与热插拔节点重枚举；ADB 密钥持久化卷挂载至 `/home/debugger/.android`（目录 `0700`，私钥 `0600`）。`caddy` 容器同样启用 `cap_drop: [ALL]` 与 `no-new-privileges:true`。
-- **可复现与完整性校验构建**：`deploy/Dockerfile` 前端阶段强制 `npm ci` 锁定 `package-lock.json` 依赖树；下载 `scrcpy-server-v5.0.1` 后使用固定 `ARG SCRCPY_SHA256` 执行 `sha256sum -c -` 完整性校验，阻断供应链篡改。
+- **可复现与完整性校验构建**：`deploy/Dockerfile` 采用 `--platform=$BUILDPLATFORM` 原生交叉构建 `linux/amd64` + `linux/arm64` 双架构镜像；前端阶段强制 `npm ci` 并将产物内嵌至 Go 二进制 `backend/internal/webui/dist`；下载 `scrcpy-server-v5.0.1` 后使用固定 `ARG SCRCPY_SHA256` 执行 `sha256sum -c -` 完整性校验，阻断供应链篡改。
+- **双模式零源码发布体系（GitHub Actions）**：推送 `v*` Tag 或在 GitHub Actions 手动 `Run workflow` 时，`.github/workflows/release.yml` 自动将 `linux/amd64` + `linux/arm64` 容器镜像发布至 `ghcr.io/windtobeone/an`（版本号 + `latest`），并同步发布 GitHub Release（双架构原生发行包 `tar.gz`、`SHA256SUMS.txt`、`docker-compose.prod.yml`、`Caddyfile`、`Caddyfile.host` 与 `install.sh`）；生产机无需拉取 Git 仓库即可通过 `install.sh --mode docker|host` 一键部署（宿主机模式默认 `LISTEN_ADDR=127.0.0.1:8080`，详见 [docs/DEPLOYMENT.md](./DEPLOYMENT.md)）。
 - 注意：宿主机/虚拟机 OS 层不得同时运行占用 USB 接口的 `adb server`（除非显式改用 `ADB_SERVER_SOCKET` 代理模式）。
 
 ### 5.4 容器健康检查与日志轮转策略

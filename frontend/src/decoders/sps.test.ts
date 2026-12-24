@@ -31,3 +31,4 @@ describe('H.264 Annex-B SPS parser', () => {
     expect(extractH264CodecString(new Uint8Array())).toBe('avc1.42e01f')
   })
 })
+

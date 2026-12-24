@@ -529,3 +529,12 @@ func TestHealthDegradedAndSanitizedUploadErrors(t *testing.T) {
 	}
 }
 
+func TestConfigEffectiveListenAddr(t *testing.T) {
+	if got := (config.Config{Port: "8080"}).EffectiveListenAddr(); got != ":8080" {
+		t.Fatalf("default listen addr = %q, want :8080", got)
+	}
+	if got := (config.Config{Port: "8080", ListenAddr: "127.0.0.1:8080"}).EffectiveListenAddr(); got != "127.0.0.1:8080" {
+		t.Fatalf("explicit listen addr = %q, want 127.0.0.1:8080", got)
+	}
+}
+

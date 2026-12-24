@@ -48,5 +48,8 @@ jobs:
     needs: [backend, frontend]
     steps:
       - uses: actions/checkout@v4
+      - name: Validate install script syntax
+        run: bash -n deploy/install.sh
       - name: Build container image
         run: docker build -f deploy/Dockerfile .
+

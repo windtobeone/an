@@ -43,3 +43,4 @@ describe('fetchJSON', () => {
     expect(res.errorText).toBe('HTTP 502 Bad Gateway')
   })
 })
+

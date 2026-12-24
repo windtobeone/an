@@ -36,3 +36,4 @@ export async function fetchJSON<T>(
 
   return { status: res.status, ok: res.ok, data, errorText }
 }
+
