@@ -54,30 +54,37 @@ function connect() {
   state.value = 'idle'
   statusMsg.value = '正在连接 Logcat...'
 
-  ws = new WebSocket(url)
-  ws.onmessage = (ev) => {
-    if (typeof ev.data !== 'string') return
-    const msg = JSON.parse(ev.data) as LogcatServerEvent
-    if (msg.type === 'status') {
-      state.value = msg.state
-      statusMsg.value = msg.message || ''
-    } else if (msg.type === 'logs' && msg.lines.length > 0) {
-      const next = lines.value.concat(msg.lines)
-      lines.value = next.length > MAX_LINES ? next.slice(next.length - MAX_LINES) : next
-      if (autoScroll.value) {
-        void nextTick(() => {
-          if (listRef.value) {
-            listRef.value.scrollTop = listRef.value.scrollHeight
-          }
-        })
+  const socket = new WebSocket(url)
+  ws = socket
+  socket.onmessage = (ev) => {
+    if (ws !== socket || typeof ev.data !== 'string') return
+    try {
+      const msg = JSON.parse(ev.data) as LogcatServerEvent
+      if (msg.type === 'status') {
+        state.value = msg.state
+        statusMsg.value = msg.message || ''
+      } else if (msg.type === 'logs' && msg.lines.length > 0) {
+        const next = lines.value.concat(msg.lines)
+        lines.value = next.length > MAX_LINES ? next.slice(next.length - MAX_LINES) : next
+        if (autoScroll.value) {
+          void nextTick(() => {
+            if (listRef.value) {
+              listRef.value.scrollTop = listRef.value.scrollHeight
+            }
+          })
+        }
       }
+    } catch {
+      // Ignore malformed JSON logcat frame
     }
   }
-  ws.onerror = () => {
+  socket.onerror = () => {
+    if (ws !== socket) return
     state.value = 'error'
     statusMsg.value = 'Logcat WebSocket 连接失败'
   }
-  ws.onclose = () => {
+  socket.onclose = () => {
+    if (ws !== socket) return
     if (state.value === 'streaming') {
       state.value = 'stopped'
       statusMsg.value = 'Logcat 已断开'
@@ -88,8 +95,13 @@ function connect() {
 
 function disconnect() {
   if (ws) {
-    ws.close()
+    const old = ws
     ws = null
+    old.onopen = null
+    old.onmessage = null
+    old.onerror = null
+    old.onclose = null
+    old.close()
   }
   state.value = 'idle'
 }
@@ -121,7 +133,10 @@ function lineClass(line: string): string {
 
 watch(
   () => [props.visible, props.serial] as const,
-  ([vis, serial]) => {
+  ([vis, serial], prev) => {
+    if (prev && prev[1] !== serial) {
+      lines.value = []
+    }
     if (vis && serial) {
       connect()
     } else {

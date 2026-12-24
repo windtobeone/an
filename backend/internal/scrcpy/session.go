@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -18,7 +19,47 @@ import (
 	"github.com/local/android-web-debugger/internal/adb"
 )
 
-const remoteScrcpyJar = "/data/local/tmp/scrcpy-server.jar"
+const (
+	remoteScrcpyJar   = "/data/local/tmp/scrcpy-server.jar"
+	maxActiveSessions = 16
+
+	minMaxSize = 240
+	maxMaxSize = 2560
+	minBitRate = 250_000
+	maxBitRate = 20_000_000
+	minMaxFPS  = 1
+	maxMaxFPS  = 120
+)
+
+// ErrTooManySessions is returned when the active device session limit is reached.
+var ErrTooManySessions = errors.New("too many active device sessions")
+
+// ClampStreamParams fills zero values from defaults and clamps parameters to safe bounds.
+func ClampStreamParams(opts, defaults StreamParams) StreamParams {
+	if opts.MaxSize <= 0 {
+		opts.MaxSize = defaults.MaxSize
+	}
+	if opts.BitRate <= 0 {
+		opts.BitRate = defaults.BitRate
+	}
+	if opts.MaxFPS <= 0 {
+		opts.MaxFPS = defaults.MaxFPS
+	}
+	opts.MaxSize = clampInt(opts.MaxSize, minMaxSize, maxMaxSize)
+	opts.BitRate = clampInt(opts.BitRate, minBitRate, maxBitRate)
+	opts.MaxFPS = clampInt(opts.MaxFPS, minMaxFPS, maxMaxFPS)
+	return opts
+}
+
+func clampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
 
 // StreamParams configures scrcpy-server encoding settings.
 type StreamParams struct {
@@ -85,26 +126,27 @@ type Client struct {
 
 // Session manages one active scrcpy-server process and its subscribed WebSocket clients.
 type Session struct {
-	serial     string
-	adbMgr     *adb.Manager
-	jarPath    string
-	params     StreamParams
-	onEmpty    func(serial string)
+	serial  string
+	adbMgr  *adb.Manager
+	jarPath string
+	params  StreamParams
+	onEmpty func(serial string)
 
-	mu            sync.RWMutex
-	clients       map[*Client]struct{}
-	deviceName    string
-	width         uint32
-	height        uint32
-	configFrame   []byte
-	controlConn   net.Conn
-	controlMu     sync.Mutex
-	clipboardSeq  atomic.Uint64
-	lastResetNs   atomic.Int64
-	streamCancel  context.CancelFunc
-	streamDone    chan struct{}
-	idleTimer     *time.Timer
-	closed        bool
+	startMu      sync.Mutex
+	mu           sync.RWMutex
+	clients      map[*Client]struct{}
+	deviceName   string
+	width        uint32
+	height       uint32
+	configFrame  []byte
+	controlConn  net.Conn
+	controlMu    sync.Mutex
+	clipboardSeq atomic.Uint64
+	lastResetNs  atomic.Int64
+	streamCancel context.CancelFunc
+	streamDone   chan struct{}
+	idleTimer    *time.Timer
+	closed       bool
 }
 
 // SessionManager coordinates per-device scrcpy sessions.
@@ -127,21 +169,36 @@ func NewSessionManager(adbMgr *adb.Manager, jarPath string, defaults StreamParam
 	}
 }
 
+// HasCapacity reports whether another device session can be created or joined.
+func (m *SessionManager) HasCapacity(serial string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.sessions[serial]; ok {
+		return true
+	}
+	return len(m.sessions) < maxActiveSessions
+}
+
 // Subscribe attaches a WebSocket client to a device session, starting scrcpy-server if needed.
-func (m *SessionManager) Subscribe(serial string, opts StreamParams) (*Session, *Client) {
-	if opts.MaxSize <= 0 {
-		opts.MaxSize = m.defaultOpts.MaxSize
-	}
-	if opts.BitRate <= 0 {
-		opts.BitRate = m.defaultOpts.BitRate
-	}
-	if opts.MaxFPS <= 0 {
-		opts.MaxFPS = m.defaultOpts.MaxFPS
-	}
+// Lock ordering is strictly m.mu -> sess.mu to eliminate idle-timer TOCTOU races.
+func (m *SessionManager) Subscribe(serial string, opts StreamParams) (*Session, *Client, error) {
+	opts = ClampStreamParams(opts, m.defaultOpts)
 
 	m.mu.Lock()
 	sess, ok := m.sessions[serial]
+	created := false
+	if ok {
+		sess.mu.Lock()
+		if sess.closed {
+			sess.mu.Unlock()
+			ok = false
+		}
+	}
 	if !ok {
+		if len(m.sessions) >= maxActiveSessions {
+			m.mu.Unlock()
+			return nil, nil, ErrTooManySessions
+		}
 		sess = &Session{
 			serial:  serial,
 			adbMgr:  m.adbMgr,
@@ -151,12 +208,54 @@ func (m *SessionManager) Subscribe(serial string, opts StreamParams) (*Session, 
 			onEmpty: m.removeSession,
 		}
 		m.sessions[serial] = sess
+		sess.mu.Lock()
+		created = true
 	}
-	m.mu.Unlock()
+
+	if sess.idleTimer != nil {
+		sess.idleTimer.Stop()
+		sess.idleTimer = nil
+	}
 
 	client := &Client{Send: make(chan OutgoingMessage, 128)}
-	sess.addClient(client, !ok)
-	return sess, client
+	sess.clients[client] = struct{}{}
+
+	needStart := created || sess.streamCancel == nil
+	needResetVideo := false
+	if !needStart {
+		if sess.width > 0 && sess.height > 0 {
+			client.waitingForKey.Store(true)
+			enqueueJSON(client, SessionInfo{
+				Type:       "session",
+				Serial:     sess.serial,
+				DeviceName: sess.deviceName,
+				Codec:      "h264",
+				Width:      sess.width,
+				Height:     sess.height,
+			})
+			enqueueJSON(client, StatusEvent{Type: "status", State: "streaming"})
+			if len(sess.configFrame) > 0 {
+				cfgCopy := append([]byte(nil), sess.configFrame...)
+				select {
+				case client.Send <- OutgoingMessage{IsBinary: true, Data: cfgCopy}:
+				default:
+				}
+			}
+			needResetVideo = true
+		} else {
+			enqueueJSON(client, StatusEvent{Type: "status", State: "connecting", Message: "Starting scrcpy stream..."})
+		}
+	}
+
+	sess.mu.Unlock()
+	m.mu.Unlock()
+
+	if needStart {
+		sess.startStream()
+	} else if needResetVideo {
+		sess.requestResetVideoThrottled()
+	}
+	return sess, client, nil
 }
 
 // Unsubscribe detaches a WebSocket client from its session.
@@ -173,59 +272,26 @@ func (m *SessionManager) Unsubscribe(serial string, client *Client) {
 func (m *SessionManager) removeSession(serial string) {
 	m.mu.Lock()
 	sess, ok := m.sessions[serial]
-	if ok {
-		delete(m.sessions, serial)
-	}
-	m.mu.Unlock()
-	if ok {
-		sess.stop()
-	}
-}
-
-func (s *Session) addClient(client *Client, startNow bool) {
-	s.mu.Lock()
-	if s.idleTimer != nil {
-		s.idleTimer.Stop()
-		s.idleTimer = nil
-	}
-	s.clients[client] = struct{}{}
-	hasActiveStream := s.streamCancel != nil
-	deviceName := s.deviceName
-	width := s.width
-	height := s.height
-	var cachedConfig []byte
-	if len(s.configFrame) > 0 {
-		cachedConfig = append([]byte(nil), s.configFrame...)
-	}
-	s.mu.Unlock()
-
-	if !hasActiveStream || startNow {
-		s.startStream()
+	if !ok {
+		m.mu.Unlock()
 		return
 	}
-
-	// Joining an already-active stream: replay session metadata + SPS/PPS and request IDR.
-	if width > 0 && height > 0 {
-		client.waitingForKey.Store(true)
-		s.sendJSON(client, SessionInfo{
-			Type:       "session",
-			Serial:     s.serial,
-			DeviceName: deviceName,
-			Codec:      "h264",
-			Width:      width,
-			Height:     height,
-		})
-		s.sendJSON(client, StatusEvent{Type: "status", State: "streaming"})
-		if len(cachedConfig) > 0 {
-			select {
-			case client.Send <- OutgoingMessage{IsBinary: true, Data: cachedConfig}:
-			default:
-			}
-		}
-		s.requestResetVideoThrottled()
-	} else {
-		s.sendJSON(client, StatusEvent{Type: "status", State: "connecting", Message: "Starting scrcpy stream..."})
+	sess.mu.Lock()
+	if len(sess.clients) > 0 || sess.closed {
+		sess.mu.Unlock()
+		m.mu.Unlock()
+		return
 	}
+	sess.closed = true
+	if sess.idleTimer != nil {
+		sess.idleTimer.Stop()
+		sess.idleTimer = nil
+	}
+	delete(m.sessions, serial)
+	sess.mu.Unlock()
+	m.mu.Unlock()
+
+	sess.stopStream()
 }
 
 func (s *Session) removeClient(client *Client) {
@@ -236,25 +302,22 @@ func (s *Session) removeClient(client *Client) {
 	}
 	empty := len(s.clients) == 0 && !s.closed
 	if empty && s.idleTimer == nil {
+		serial := s.serial
+		onEmpty := s.onEmpty
 		s.idleTimer = time.AfterFunc(2*time.Second, func() {
-			s.mu.RLock()
-			stillEmpty := len(s.clients) == 0
-			s.mu.RUnlock()
-			if stillEmpty && s.onEmpty != nil {
-				s.onEmpty(s.serial)
+			if onEmpty != nil {
+				onEmpty(serial)
 			}
 		})
 	}
 	s.mu.Unlock()
 }
 
-func (s *Session) stop() {
+func (s *Session) stopStream() {
+	s.startMu.Lock()
+	defer s.startMu.Unlock()
+
 	s.mu.Lock()
-	s.closed = true
-	if s.idleTimer != nil {
-		s.idleTimer.Stop()
-		s.idleTimer = nil
-	}
 	cancel := s.streamCancel
 	done := s.streamDone
 	s.streamCancel = nil
@@ -269,9 +332,32 @@ func (s *Session) stop() {
 }
 
 func (s *Session) startStream() {
+	s.startMu.Lock()
+	defer s.startMu.Unlock()
+
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
 	oldCancel := s.streamCancel
 	oldDone := s.streamDone
+	s.streamCancel = nil
+	s.streamDone = nil
+	s.mu.Unlock()
+
+	if oldCancel != nil {
+		oldCancel()
+	}
+	if oldDone != nil {
+		<-oldDone
+	}
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	s.streamCancel = cancel
@@ -281,13 +367,6 @@ func (s *Session) startStream() {
 	s.configFrame = nil
 	params := s.params
 	s.mu.Unlock()
-
-	if oldCancel != nil {
-		oldCancel()
-	}
-	if oldDone != nil {
-		<-oldDone
-	}
 
 	s.broadcastJSON(StatusEvent{Type: "status", State: "connecting", Message: "Launching scrcpy-server on device..."})
 	go s.runStreamLoop(ctx, done, params)
@@ -308,7 +387,9 @@ func (s *Session) runStreamLoop(ctx context.Context, done chan struct{}, params 
 	}()
 
 	if err := s.adbMgr.Push(ctx, s.serial, s.jarPath, remoteScrcpyJar); err != nil {
-		s.broadcastStatusError("adb push scrcpy-server failed: " + err.Error())
+		if ctx.Err() == nil {
+			s.broadcastStatusError("adb push scrcpy-server failed: " + err.Error())
+		}
 		return
 	}
 
@@ -322,7 +403,9 @@ func (s *Session) runStreamLoop(ctx context.Context, done chan struct{}, params 
 		MaxFPS:  params.MaxFPS,
 	})
 	if err != nil {
-		s.broadcastStatusError(err.Error())
+		if ctx.Err() == nil {
+			s.broadcastStatusError(err.Error())
+		}
 		return
 	}
 	defer func() {
@@ -336,7 +419,9 @@ func (s *Session) runStreamLoop(ctx context.Context, done chan struct{}, params 
 
 	videoConn, controlConn, err := s.connectSockets(ctx, socketName)
 	if err != nil {
-		s.broadcastStatusError("connect scrcpy sockets failed: " + err.Error())
+		if ctx.Err() == nil {
+			s.broadcastStatusError("connect scrcpy sockets failed: " + err.Error())
+		}
 		return
 	}
 	defer videoConn.Close()
@@ -369,7 +454,9 @@ func (s *Session) runStreamLoop(ctx context.Context, done chan struct{}, params 
 
 	deviceName, codecID, err := ReadDeviceMeta(videoConn)
 	if err != nil {
-		s.broadcastStatusError("read device metadata failed: " + err.Error())
+		if ctx.Err() == nil {
+			s.broadcastStatusError("read device metadata failed: " + err.Error())
+		}
 		return
 	}
 	if codecID != CodecIDH264 {
@@ -549,15 +636,17 @@ func (s *Session) HandleClientMessage(raw []byte) error {
 		return s.handleAction(msg.Name)
 	case "config":
 		s.mu.Lock()
+		next := s.params
 		if msg.MaxSize > 0 {
-			s.params.MaxSize = msg.MaxSize
+			next.MaxSize = msg.MaxSize
 		}
 		if msg.BitRate > 0 {
-			s.params.BitRate = msg.BitRate
+			next.BitRate = msg.BitRate
 		}
 		if msg.MaxFPS > 0 {
-			s.params.MaxFPS = msg.MaxFPS
+			next.MaxFPS = msg.MaxFPS
 		}
+		s.params = ClampStreamParams(next, s.params)
 		s.mu.Unlock()
 		s.startStream()
 		return nil
@@ -751,7 +840,7 @@ func (s *Session) broadcastJSON(v any) {
 	s.mu.RUnlock()
 }
 
-func (s *Session) sendJSON(c *Client, v any) {
+func enqueueJSON(c *Client, v any) {
 	data, err := json.Marshal(v)
 	if err != nil {
 		return

@@ -116,3 +116,50 @@ func TestHandleTouchVirtualFinger(t *testing.T) {
 	}
 }
 
+func TestClampStreamParams(t *testing.T) {
+	defaults := StreamParams{MaxSize: 1080, BitRate: 4000000, MaxFPS: 60}
+	got := ClampStreamParams(StreamParams{MaxSize: 99999, BitRate: 100, MaxFPS: 999}, defaults)
+	if got.MaxSize != maxMaxSize || got.BitRate != minBitRate || got.MaxFPS != maxMaxFPS {
+		t.Fatalf("unexpected clamped params: %+v", got)
+	}
+	gotDefault := ClampStreamParams(StreamParams{}, defaults)
+	if gotDefault != defaults {
+		t.Fatalf("expected defaults %+v, got %+v", defaults, gotDefault)
+	}
+}
+
+func TestSessionRemoveTOCTOU(t *testing.T) {
+	mgr := NewSessionManager(nil, "", StreamParams{MaxSize: 1080, BitRate: 4000000, MaxFPS: 60})
+	// Pre-populate a session with 1 client and call removeSession concurrently:
+	// removeSession must NOT remove or close a session that still has an active client.
+	c := &Client{Send: make(chan OutgoingMessage, 4)}
+	sess := &Session{
+		serial:  "dev1",
+		clients: map[*Client]struct{}{c: {}},
+		onEmpty: mgr.removeSession,
+	}
+	mgr.sessions["dev1"] = sess
+
+	mgr.removeSession("dev1")
+	if sess.closed {
+		t.Fatalf("removeSession closed session while client was still attached")
+	}
+	if _, ok := mgr.sessions["dev1"]; !ok {
+		t.Fatalf("removeSession deleted active session from map")
+	}
+
+	// Now detach client and removeSession -> must close and remove cleanly.
+	sess.mu.Lock()
+	delete(sess.clients, c)
+	close(c.Send)
+	sess.mu.Unlock()
+
+	mgr.removeSession("dev1")
+	if !sess.closed {
+		t.Fatalf("expected empty session to be marked closed")
+	}
+	if _, ok := mgr.sessions["dev1"]; ok {
+		t.Fatalf("expected empty session to be removed from map")
+	}
+}
+

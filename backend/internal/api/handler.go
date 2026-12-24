@@ -23,7 +23,11 @@ import (
 	"github.com/local/android-web-debugger/internal/scrcpy"
 )
 
-const maxUploadBytes = 512 << 20 // 512 MB
+const (
+	maxUploadBytes       = 512 << 20 // 512 MB
+	maxConcurrentUploads = 2
+	maxConcurrentLogcats = 8
+)
 
 // ADBClient defines ADB operations required by the HTTP/WebSocket handlers.
 type ADBClient interface {
@@ -47,6 +51,8 @@ type Handler struct {
 	sessions        *scrcpy.SessionManager
 	auth            *authGuard
 	connectAllowNet []netip.Prefix
+	uploadSem       chan struct{}
+	logcatSem       chan struct{}
 	upgrader        websocket.Upgrader
 }
 
@@ -59,6 +65,8 @@ func NewHandler(cfg config.Config, adbMgr ADBClient, sessions *scrcpy.SessionMan
 		sessions:        sessions,
 		auth:            auth,
 		connectAllowNet: parseCIDRs(cfg.ADBConnectAllowCIDRs),
+		uploadSem:       make(chan struct{}, maxConcurrentUploads),
+		logcatSem:       make(chan struct{}, maxConcurrentLogcats),
 	}
 	h.upgrader = websocket.Upgrader{
 		ReadBufferSize:  4096,
@@ -243,12 +251,19 @@ func (h *Handler) handleEnableTCPIP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
 	var body struct {
 		Port int `json:"port"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&body)
-	if body.Port <= 0 {
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&body)
+	}
+	if body.Port == 0 {
 		body.Port = 5555
+	}
+	if body.Port < 1024 || body.Port > 65535 {
+		writeError(w, http.StatusBadRequest, "port must be between 1024 and 65535")
+		return
 	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
@@ -294,17 +309,20 @@ func (h *Handler) handleInstallAPK(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tmpPath, filename, err := saveUploadedTempFile(w, r)
+	select {
+	case h.uploadSem <- struct{}{}:
+		defer func() { <-h.uploadSem }()
+	default:
+		writeError(w, http.StatusTooManyRequests, "another upload is already in progress, please retry")
+		return
+	}
+
+	tmpPath, filename, err := saveUploadedTempFile(w, r, ".apk")
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	defer os.Remove(tmpPath)
-
-	if !strings.HasSuffix(strings.ToLower(filename), ".apk") {
-		writeError(w, http.StatusBadRequest, "only .apk files are supported on /install")
-		return
-	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
 	defer cancel()
@@ -328,7 +346,15 @@ func (h *Handler) handlePushFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tmpPath, filename, err := saveUploadedTempFile(w, r)
+	select {
+	case h.uploadSem <- struct{}{}:
+		defer func() { <-h.uploadSem }()
+	default:
+		writeError(w, http.StatusTooManyRequests, "another upload is already in progress, please retry")
+		return
+	}
+
+	tmpPath, filename, err := saveUploadedTempFile(w, r, "")
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -351,7 +377,7 @@ func (h *Handler) handlePushFile(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func saveUploadedTempFile(w http.ResponseWriter, r *http.Request) (string, string, error) {
+func saveUploadedTempFile(w http.ResponseWriter, r *http.Request, requiredExt string) (string, string, error) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
 	reader, err := r.MultipartReader()
 	if err != nil {
@@ -372,13 +398,19 @@ func saveUploadedTempFile(w http.ResponseWriter, r *http.Request) (string, strin
 		}
 
 		filename := filepath.Base(part.FileName())
-		if filename == "." || filename == "" || filename == "/" {
-			filename = "upload.bin"
+		if filename == "." || filename == ".." || filename == "" || filename == "/" {
+			_ = part.Close()
+			return "", "", errors.New("invalid upload filename")
 		}
 		ext := strings.ToLower(filepath.Ext(filename))
-		if len(ext) > 16 || strings.ContainsAny(ext, `/\ `) {
+		if requiredExt != "" && ext != requiredExt {
+			_ = part.Close()
+			return "", "", errors.New("only " + requiredExt + " files are supported on /install")
+		}
+		if len(ext) > 16 || strings.ContainsAny(ext, `/\ "';`) {
 			ext = ""
 		}
+
 		tmpFile, err := os.CreateTemp("", "awd-upload-*"+ext)
 		if err != nil {
 			_ = part.Close()
@@ -402,6 +434,14 @@ func (h *Handler) handleLogcatWS(w http.ResponseWriter, r *http.Request) {
 	serial := r.PathValue("serial")
 	if err := ValidateSerial(serial); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	select {
+	case h.logcatSem <- struct{}{}:
+		defer func() { <-h.logcatSem }()
+	default:
+		writeError(w, http.StatusTooManyRequests, "too many active logcat streams")
 		return
 	}
 
@@ -543,12 +583,20 @@ func (h *Handler) handleStreamWS(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if !h.sessions.HasCapacity(serial) {
+		writeError(w, http.StatusTooManyRequests, scrcpy.ErrTooManySessions.Error())
+		return
+	}
 
-	opts := scrcpy.StreamParams{
+	opts := scrcpy.ClampStreamParams(scrcpy.StreamParams{
 		MaxSize: parsePositiveQueryInt(r, "maxSize", h.cfg.DefaultMaxSize),
 		BitRate: parsePositiveQueryInt(r, "bitRate", h.cfg.DefaultBitRate),
 		MaxFPS:  parsePositiveQueryInt(r, "maxFps", h.cfg.DefaultMaxFPS),
-	}
+	}, scrcpy.StreamParams{
+		MaxSize: h.cfg.DefaultMaxSize,
+		BitRate: h.cfg.DefaultBitRate,
+		MaxFPS:  h.cfg.DefaultMaxFPS,
+	})
 
 	conn, err := h.upgrader.Upgrade(w, r, nil)
 	if err != nil {
@@ -556,11 +604,21 @@ func (h *Handler) handleStreamWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sess, client := h.sessions.Subscribe(serial, opts)
-	defer func() {
-		h.sessions.Unsubscribe(serial, client)
+	sess, client, err := h.sessions.Subscribe(serial, opts)
+	if err != nil {
+		_ = conn.WriteJSON(scrcpy.StatusEvent{Type: "status", State: "error", Message: err.Error()})
 		_ = conn.Close()
-	}()
+		return
+	}
+
+	var cleanupOnce sync.Once
+	cleanup := func() {
+		cleanupOnce.Do(func() {
+			h.sessions.Unsubscribe(serial, client)
+			_ = conn.Close()
+		})
+	}
+	defer cleanup()
 
 	writeDone := make(chan struct{})
 	go func() {
@@ -610,6 +668,8 @@ func (h *Handler) handleStreamWS(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Unsubscribe and close socket BEFORE waiting on writeDone so writer exits immediately.
+	cleanup()
 	<-writeDone
 }
 
@@ -662,7 +722,22 @@ func parsePositiveQueryInt(r *http.Request, key string, fallback int) int {
 }
 
 func sanitizedFilename(s string) string {
-	return strings.NewReplacer(":", "_", "/", "_", "\\", "_", " ", "_").Replace(s)
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch {
+		case r <= 0x20 || r == 0x7f || r == ':' || r == '/' || r == '\\' || r == '"' || r == '\'' || r == ';':
+			b.WriteByte('_')
+		default:
+			b.WriteRune(r)
+		}
+	}
+	res := strings.ReplaceAll(b.String(), "..", "_")
+	res = strings.Trim(res, ". ")
+	if res == "" {
+		return "file"
+	}
+	return res
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

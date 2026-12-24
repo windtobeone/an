@@ -72,6 +72,19 @@ let noticeTimer: number | null = null
 const isStreaming = computed(() => streamState.value === 'streaming' || streamState.value === 'connecting')
 const selectedDevice = computed(() => devices.value.find((d) => d.serial === selectedSerial.value) ?? null)
 
+watch(selectedSerial, (next, prev) => {
+  if (!prev || next === prev) return
+  const wasActive = isStreaming.value || isReconnecting.value
+  deviceClipboard.value = ''
+  if (wasActive) {
+    stopStream()
+    const targetReady = devices.value.some((d) => d.serial === next && d.state === 'device')
+    if (next && targetReady) {
+      startStream()
+    }
+  }
+})
+
 watch(notice, (val) => {
   if (noticeTimer !== null) {
     clearTimeout(noticeTimer)
@@ -297,6 +310,7 @@ function startStream() {
         deviceName.value = msg.deviceName
         width.value = msg.width
         height.value = msg.height
+        stageRef.value?.onSessionResize(msg.width, msg.height)
       } else if (msg.type === 'status') {
         streamState.value = msg.state
         if (msg.message) statusMessage.value = msg.message

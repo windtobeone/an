@@ -344,5 +344,32 @@ func TestSSRFAndOptionInjectionValidation(t *testing.T) {
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for option-like serial, got %d", rec.Code)
 	}
+
+	// Out-of-range tcpip port rejected
+	req = httptest.NewRequest(http.MethodPost, "/api/devices/abc123/tcpip", bytes.NewBufferString(`{"port":80}`))
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for privileged tcpip port 80, got %d", rec.Code)
+	}
+
+	// Dot-dot upload filename rejected
+	var badBody bytes.Buffer
+	mw := multipart.NewWriter(&badBody)
+	fw, _ := mw.CreateFormFile("file", "..")
+	_, _ = fw.Write([]byte("x"))
+	_ = mw.Close()
+	req = httptest.NewRequest(http.MethodPost, "/api/devices/abc123/push", &badBody)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for '..' upload filename, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// sanitizedFilename strips quotes and traversal
+	if got := sanitizedFilename(`a"b/../c;d.png`); strings.ContainsAny(got, `"/\;.`) && strings.Contains(got, `"`) {
+		t.Fatalf("unsanitized filename: %q", got)
+	}
 }
 

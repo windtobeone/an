@@ -197,6 +197,7 @@
 - **登录暴力破解防护**：按真实客户端 IP 限流（5 分钟窗口最多 10 次失败，有界内存容量 1024 条目 + TTL 淘汰）；解析 `X-Forwarded-For` 时从右向左仅剥离 `TRUSTED_PROXY_CIDRS` 内可信代理。
 - **严格 WebSocket `CheckOrigin`**：拒绝非同源 `Origin`（仅允许与当前请求 `Host` 同源或显式列入 `ALLOWED_ORIGINS`），彻底阻断跨站 WebSocket 劫持（CSWSH）。
 - **防 SSRF 与 CLI 选项注入**：`/api/devices/connect` 与 `disconnect` 强制 `host:port` 格式、禁止前导 `-` 及控制字符；`connect` 解析目标 IP（含 IPv4-mapped IPv6 `Unmap`），拦截回环（`127.0.0.0/8`、`::1`）、链路本地/云元数据（`169.254.0.0/16`、`fe80::/10`）、组播/未指定地址及 `localhost`/`host.docker.internal`，默认仅放行私网 LAN + Tailscale CGNAT + IPv6 ULA（可通过 `ADB_CONNECT_ALLOW_CIDRS` 自定义）。
+- **并发与输入边界限流**：上传接口并发上限 `2`（落盘前先校验 `.apk` 后缀与安全文件名，拒绝 `..` 及 Header 特殊字符）；Logcat WebSocket 并发上限 `8`；活跃 `scrcpy` 设备会话上限 `16`；流参数强制钳制在安全区间（`maxSize: 240..2560`、`bitRate: 250000..20000000`、`maxFps: 1..120`、`tcpip port: 1024..65535`）。
 
 错误统一格式（HTTP 4xx/5xx）：
 ```json
@@ -315,7 +316,7 @@
 - **前端解码器自动选择与热切换**：
   1. 检测 `window.isSecureContext && typeof VideoDecoder !== 'undefined'`：优先使用 **WebCodecs (`VideoDecoder`)**，通过解析 H.264 SPS NAL 计算精确 `avc1.PPCCLL` Codec String，并自动合并 SPS/PPS + IDR 送入硬件解码渲染至 `<canvas>`。
   2. 否则（或用户手动切换）：降级至 **MSE (`jmuxer`)**，将 H.264 Annex-B 实时封装为 fMP4 送入 `<video>` 播放（非安全上下文下禁用 `WebCodecs` 选项并提示需 HTTPS）。
-  3. **运行中热切换与生命周期复位**：`StreamStage` 缓存最新 `SPS/PPS` 配置帧；当用户在投屏过程中切换 `WebCodecs` / `MSE` 时，立即向新解码器回放缓存配置帧并下发 `reset_video` 请求新 IDR 关键帧；每次新会话进入 `connecting` 状态时自动重建解码器并清零状态，同时后端 `runStreamLoop` 退出时清空 `streamCancel/streamDone/width/height/configFrame` 并随 `ctx` 取消立即关闭底层 Socket，杜绝僵尸会话导致黑屏。
+  3. **运行中热切换与生命周期复位**：`StreamStage` 缓存最新 `SPS/PPS` 配置帧；当用户在投屏过程中切换 `WebCodecs` / `MSE` 时，立即向新解码器回放缓存配置帧并下发 `reset_video` 请求新 IDR 关键帧；收到 `session` 分辨率事件时同步调用 `onSessionResize()` 在后续 `isConfig`/`isKeyFrame` 到达前完成解码器尺寸重置；切换设备下拉框时自动切换或停止流并清空设备剪贴板/Logcat 缓冲；后端采用严格 `m.mu -> s.mu` 锁序防止空闲回收 TOCTOU 竞态，且 WS 断开时立即 `Unsubscribe` 唤醒写协程。
 
 ### 5.3 容器默认 USB 直通策略
 

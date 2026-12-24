@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { ref, watch } from 'vue'
 import type { DeviceActionName, WSClientMessage } from '../types/protocol'
 
 const props = defineProps<{
@@ -12,6 +12,15 @@ const emit = defineEmits<{
 }>()
 
 const screenOff = ref(false)
+
+watch(
+  () => [props.serial, props.connected] as const,
+  ([, connected], prev) => {
+    if (!connected || (prev && prev[0] !== props.serial)) {
+      screenOff.value = false
+    }
+  }
+)
 
 function sendAction(name: DeviceActionName) {
   emit('control', { type: 'action', name })

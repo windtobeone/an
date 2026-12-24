@@ -104,6 +104,12 @@ function setupDecoder() {
   }
 }
 
+function onSessionResize(w: number, h: number) {
+  if (w > 0 && h > 0) {
+    adapter?.resize(w, h)
+  }
+}
+
 function feedVideoPacket(isConfig: boolean, isKeyFrame: boolean, ptsUs: number, payload: Uint8Array) {
   if (isConfig) {
     lastConfigPayload = new Uint8Array(payload)
@@ -341,15 +347,6 @@ watch(effectiveDecoderKind, () => {
   setupDecoder()
 })
 
-watch(
-  () => [props.width, props.height] as const,
-  ([w, h]) => {
-    if (w > 0 && h > 0) {
-      adapter?.resize(w, h)
-    }
-  }
-)
-
 onMounted(() => {
   setupDecoder()
   fpsTimer = window.setInterval(() => {
@@ -369,7 +366,7 @@ onBeforeUnmount(() => {
   adapter = null
 })
 
-defineExpose({ feedVideoPacket })
+defineExpose({ feedVideoPacket, onSessionResize })
 </script>
 
 <template>
