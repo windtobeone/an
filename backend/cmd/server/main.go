@@ -21,6 +21,12 @@ func main() {
 		_ = os.Unsetenv("ADB_SERVER_SOCKET")
 	}
 	cfg := config.Load()
+	if err := cfg.Validate(); err != nil {
+		log.Fatalf("[startup] configuration error: %v", err)
+	}
+	if cfg.AllowUnauthenticated && cfg.AuthToken == "" {
+		log.Printf("[startup] WARNING: running with ALLOW_UNAUTHENTICATED=true; restrict access to trusted local network only")
+	}
 	adbMgr := adb.NewManager(cfg.ADBServerSocket)
 
 	initCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

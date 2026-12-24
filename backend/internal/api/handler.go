@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -41,59 +42,128 @@ type ADBClient interface {
 
 // Handler serves REST APIs, WebSocket stream connections, and static SPA assets.
 type Handler struct {
-	cfg      config.Config
-	adbMgr   ADBClient
-	sessions *scrcpy.SessionManager
-	upgrader websocket.Upgrader
+	cfg             config.Config
+	adbMgr          ADBClient
+	sessions        *scrcpy.SessionManager
+	auth            *authGuard
+	connectAllowNet []netip.Prefix
+	upgrader        websocket.Upgrader
 }
 
 // NewHandler creates an HTTP handler wired to ADB and scrcpy session managers.
 func NewHandler(cfg config.Config, adbMgr ADBClient, sessions *scrcpy.SessionManager) *Handler {
-	return &Handler{
-		cfg:      cfg,
-		adbMgr:   adbMgr,
-		sessions: sessions,
-		upgrader: websocket.Upgrader{
-			ReadBufferSize:  4096,
-			WriteBufferSize: 65536,
-			CheckOrigin: func(r *http.Request) bool {
-				return true
-			},
-		},
+	auth := newAuthGuard(cfg.AuthToken, cfg.AllowUnauthenticated, cfg.AllowedOrigins, cfg.TrustedProxyCIDRs)
+	h := &Handler{
+		cfg:             cfg,
+		adbMgr:          adbMgr,
+		sessions:        sessions,
+		auth:            auth,
+		connectAllowNet: parseCIDRs(cfg.ADBConnectAllowCIDRs),
 	}
+	h.upgrader = websocket.Upgrader{
+		ReadBufferSize:  4096,
+		WriteBufferSize: 65536,
+		CheckOrigin:     auth.checkWebSocketOrigin,
+	}
+	return h
 }
 
 // Routes builds the HTTP router for API, WebSocket, and SPA static serving.
 func (h *Handler) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/health", h.handleHealth)
-	mux.HandleFunc("GET /api/devices", h.handleListDevices)
-	mux.HandleFunc("POST /api/devices/connect", h.handleConnectDevice)
-	mux.HandleFunc("POST /api/devices/disconnect", h.handleDisconnectDevice)
-	mux.HandleFunc("POST /api/devices/{serial}/tcpip", h.handleEnableTCPIP)
-	mux.HandleFunc("GET /api/devices/{serial}/screenshot", h.handleScreenshot)
-	mux.HandleFunc("POST /api/devices/{serial}/install", h.handleInstallAPK)
-	mux.HandleFunc("POST /api/devices/{serial}/push", h.handlePushFile)
-	mux.HandleFunc("GET /ws/stream/{serial}", h.handleStreamWS)
-	mux.HandleFunc("GET /ws/logcat/{serial}", h.handleLogcatWS)
+	mux.HandleFunc("GET /api/auth/status", h.handleAuthStatus)
+	mux.HandleFunc("POST /api/auth/login", h.handleAuthLogin)
+	mux.HandleFunc("POST /api/auth/logout", h.handleAuthLogout)
+	mux.HandleFunc("GET /api/devices", h.requireAuth(h.handleListDevices))
+	mux.HandleFunc("POST /api/devices/connect", h.requireAuth(h.handleConnectDevice))
+	mux.HandleFunc("POST /api/devices/disconnect", h.requireAuth(h.handleDisconnectDevice))
+	mux.HandleFunc("POST /api/devices/{serial}/tcpip", h.requireAuth(h.handleEnableTCPIP))
+	mux.HandleFunc("GET /api/devices/{serial}/screenshot", h.requireAuth(h.handleScreenshot))
+	mux.HandleFunc("POST /api/devices/{serial}/install", h.requireAuth(h.handleInstallAPK))
+	mux.HandleFunc("POST /api/devices/{serial}/push", h.requireAuth(h.handlePushFile))
+	mux.HandleFunc("GET /ws/stream/{serial}", h.requireAuth(h.handleStreamWS))
+	mux.HandleFunc("GET /ws/logcat/{serial}", h.requireAuth(h.handleLogcatWS))
 	mux.HandleFunc("/", h.handleStatic)
 	return mux
+}
+
+func (h *Handler) requireAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !h.auth.isAuthenticated(r) {
+			writeError(w, http.StatusUnauthorized, "authentication required")
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (h *Handler) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"authRequired":  h.auth.authRequired,
+		"authenticated": h.auth.isAuthenticated(r),
+	})
+}
+
+func (h *Handler) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !h.auth.authRequired {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
+	}
+
+	clientIP := h.auth.clientIP(r)
+	if !h.auth.limiter.allow(clientIP) {
+		writeError(w, http.StatusTooManyRequests, "too many failed login attempts, please retry later")
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	var body struct {
+		Token string `json:"token"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	if !h.auth.verifyToken(strings.TrimSpace(body.Token)) {
+		h.auth.limiter.recordFailure(clientIP)
+		writeError(w, http.StatusUnauthorized, "invalid access token")
+		return
+	}
+
+	h.auth.limiter.reset(clientIP)
+	if err := h.auth.issueSessionCookie(w, r); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to create session")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (h *Handler) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	h.auth.clearSessionCookie(w, r)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (h *Handler) handleHealth(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 	defer cancel()
 
-	ver, err := h.adbMgr.Version(ctx)
-	if err != nil {
-		ver = "unavailable: " + err.Error()
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"status":        "ok",
-		"adbVersion":    ver,
-		"adbSocket":     h.adbMgr.SocketAddress(),
 		"scrcpyVersion": "5.0.1",
-	})
+	}
+	if h.auth.isAuthenticated(r) {
+		ver, err := h.adbMgr.Version(ctx)
+		if err != nil {
+			ver = "unavailable: " + err.Error()
+		}
+		resp["adbVersion"] = ver
+		resp["adbSocket"] = h.adbMgr.SocketAddress()
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (h *Handler) handleListDevices(w http.ResponseWriter, r *http.Request) {
@@ -109,6 +179,7 @@ func (h *Handler) handleListDevices(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleConnectDevice(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
 	var body struct {
 		Address string `json:"address"`
 	}
@@ -116,14 +187,15 @@ func (h *Handler) handleConnectDevice(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid JSON payload")
 		return
 	}
-	addr := strings.TrimSpace(body.Address)
-	if addr == "" {
-		writeError(w, http.StatusBadRequest, "address is required")
-		return
-	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
+
+	addr, err := ValidateADBConnectAddress(ctx, body.Address, h.connectAllowNet)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 
 	msg, err := h.adbMgr.Connect(ctx, addr)
 	if err != nil {
@@ -137,6 +209,7 @@ func (h *Handler) handleConnectDevice(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleDisconnectDevice(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
 	var body struct {
 		Address string `json:"address"`
 	}
@@ -144,9 +217,9 @@ func (h *Handler) handleDisconnectDevice(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "invalid JSON payload")
 		return
 	}
-	addr := strings.TrimSpace(body.Address)
-	if addr == "" {
-		writeError(w, http.StatusBadRequest, "address is required")
+	addr, err := ValidateADBDisconnectAddress(body.Address)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -166,8 +239,8 @@ func (h *Handler) handleDisconnectDevice(w http.ResponseWriter, r *http.Request)
 
 func (h *Handler) handleEnableTCPIP(w http.ResponseWriter, r *http.Request) {
 	serial := r.PathValue("serial")
-	if serial == "" {
-		writeError(w, http.StatusBadRequest, "serial is required")
+	if err := ValidateSerial(serial); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	var body struct {
@@ -195,8 +268,8 @@ func (h *Handler) handleEnableTCPIP(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleScreenshot(w http.ResponseWriter, r *http.Request) {
 	serial := r.PathValue("serial")
-	if serial == "" {
-		writeError(w, http.StatusBadRequest, "serial is required")
+	if err := ValidateSerial(serial); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -216,8 +289,8 @@ func (h *Handler) handleScreenshot(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleInstallAPK(w http.ResponseWriter, r *http.Request) {
 	serial := r.PathValue("serial")
-	if serial == "" {
-		writeError(w, http.StatusBadRequest, "serial is required")
+	if err := ValidateSerial(serial); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -250,8 +323,8 @@ func (h *Handler) handleInstallAPK(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handlePushFile(w http.ResponseWriter, r *http.Request) {
 	serial := r.PathValue("serial")
-	if serial == "" {
-		writeError(w, http.StatusBadRequest, "serial is required")
+	if err := ValidateSerial(serial); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -327,8 +400,8 @@ func saveUploadedTempFile(w http.ResponseWriter, r *http.Request) (string, strin
 
 func (h *Handler) handleLogcatWS(w http.ResponseWriter, r *http.Request) {
 	serial := r.PathValue("serial")
-	if serial == "" {
-		writeError(w, http.StatusBadRequest, "serial is required")
+	if err := ValidateSerial(serial); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -466,8 +539,8 @@ func (h *Handler) handleLogcatWS(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleStreamWS(w http.ResponseWriter, r *http.Request) {
 	serial := r.PathValue("serial")
-	if serial == "" {
-		writeError(w, http.StatusBadRequest, "serial is required")
+	if err := ValidateSerial(serial); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 

@@ -29,13 +29,19 @@ adb -a -P 5037 nodaemon server
 #### 方式 C：容器直通 USB（当前默认启用）
 `deploy/docker-compose.yml` 已默认开启 `privileged: true` 并挂载 `/dev/bus/usb:/dev/bus/usb`。在 VMware 中只需通过 `虚拟机 -> 可移动设备 -> 连接小米手机` 将 USB 透传进虚拟机即可（确保虚拟机 OS 本身未运行 `adb server` 抢占 USB 接口）。
 
-### 3. 启动服务
+### 3. 配置访问令牌并启动服务
+
+服务默认开启 **Fail-Closed 令牌鉴权**，启动前先生成 `deploy/.env`（已加入 `.gitignore`，切勿提交）：
 
 ```bash
 cd deploy
+cp .env.example .env
+# 生成 24 字节强随机令牌并写入 .env
+sed -i "s/^AUTH_TOKEN=.*/AUTH_TOKEN=$(openssl rand -hex 24)/" .env
+chmod 600 .env
 docker compose up -d --build
 ```
 
-- **HTTPS 入口（推荐，激活 WebCodecs 极速硬解）**：`https://<主机IP>:18443`（首次访问自签证书点击“高级 -> 继续前往”即可；可通过 `HTTPS_PORT` 环境变量覆盖）
+- **HTTPS 入口（推荐，激活 WebCodecs 极速硬解）**：`https://<主机IP>:18443`（首次访问自签证书点击“高级 -> 继续前往”，输入 `AUTH_TOKEN` 即可解锁；可通过 `HTTPS_PORT` 环境变量覆盖）
 - **HTTP 入口（自动降级 MSE 解码）**：`http://<主机IP>:18080`（可通过 `HTTP_PORT` 环境变量覆盖）
 

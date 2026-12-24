@@ -8,9 +8,14 @@ export interface AdbDevice {
 
 export interface HealthResponse {
   status: string
-  adbVersion: string
-  adbSocket: string
+  adbVersion?: string
+  adbSocket?: string
   scrcpyVersion: string
+}
+
+export interface AuthStatusResponse {
+  authRequired: boolean
+  authenticated: boolean
 }
 
 export interface SessionEvent {

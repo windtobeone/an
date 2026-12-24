@@ -2,16 +2,22 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import DeviceToolbar from './components/DeviceToolbar.vue'
 import LogcatPanel from './components/LogcatPanel.vue'
+import LoginGate from './components/LoginGate.vue'
 import StreamStage from './components/StreamStage.vue'
 import { canUseWebCodecs, type DecoderKind } from './decoders/types'
 import {
   WS_FLAG_CONFIG,
   WS_FLAG_KEYFRAME,
   type AdbDevice,
+  type AuthStatusResponse,
   type HealthResponse,
   type ServerTextEvent,
   type WSClientMessage
 } from './types/protocol'
+
+const authChecked = ref(false)
+const authRequired = ref(false)
+const authenticated = ref(false)
 
 const devices = ref<AdbDevice[]>([])
 const selectedSerial = ref('')
@@ -79,6 +85,54 @@ watch(notice, (val) => {
   }
 })
 
+function clearSessionState() {
+  stopStream()
+  showLogcat.value = false
+  showSettings.value = false
+  devices.value = []
+  selectedSerial.value = ''
+  deviceName.value = ''
+  deviceClipboard.value = ''
+  wirelessAddr.value = ''
+  notice.value = ''
+  errorMsg.value = ''
+}
+
+function handleUnauthorized() {
+  clearSessionState()
+  authRequired.value = true
+  authenticated.value = false
+}
+
+async function checkAuthStatus() {
+  try {
+    const res = await fetch('/api/auth/status')
+    if (res.ok) {
+      const data = (await res.json()) as AuthStatusResponse
+      authRequired.value = data.authRequired
+      authenticated.value = data.authenticated
+    }
+  } catch {
+    // Keep conservative default on network error
+  } finally {
+    authChecked.value = true
+  }
+}
+
+async function onAuthenticated() {
+  authenticated.value = true
+  await Promise.all([fetchHealth(), refreshDevices()])
+}
+
+async function logout() {
+  try {
+    await fetch('/api/auth/logout', { method: 'POST' })
+  } catch {
+    // clear client state regardless of network failure
+  }
+  handleUnauthorized()
+}
+
 async function fetchHealth() {
   try {
     const res = await fetch('/api/health')
@@ -94,6 +148,10 @@ async function refreshDevices() {
   errorMsg.value = ''
   try {
     const res = await fetch('/api/devices')
+    if (res.status === 401) {
+      handleUnauthorized()
+      return
+    }
     const data = (await res.json()) as { devices?: AdbDevice[]; error?: string }
     if (!res.ok) {
       throw new Error(data.error || '获取设备列表失败')
@@ -119,6 +177,10 @@ async function connectWireless() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ address: addr })
     })
+    if (res.status === 401) {
+      handleUnauthorized()
+      return
+    }
     const data = (await res.json()) as { message?: string; error?: string }
     if (!res.ok) {
       throw new Error(data.error || '无线连接失败')
@@ -141,6 +203,10 @@ async function enableTCPIP() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ port: 5555 })
     })
+    if (res.status === 401) {
+      handleUnauthorized()
+      return
+    }
     const data = (await res.json()) as { ip?: string; port?: number; error?: string }
     if (!res.ok) {
       throw new Error(data.error || '开启 TCP/IP 调试失败')
@@ -346,6 +412,10 @@ async function handleFileUpload(file: File) {
       method: 'POST',
       body: form
     })
+    if (res.status === 401) {
+      handleUnauthorized()
+      return
+    }
     const data = (await res.json()) as { output?: string; remotePath?: string; error?: string }
     if (!res.ok) {
       throw new Error(data.error || '文件操作失败')
@@ -370,7 +440,12 @@ function onDocumentClick(e: MouseEvent) {
 
 onMounted(async () => {
   document.addEventListener('click', onDocumentClick)
-  await Promise.all([fetchHealth(), refreshDevices()])
+  await checkAuthStatus()
+  if (!authRequired.value || authenticated.value) {
+    await Promise.all([fetchHealth(), refreshDevices()])
+  } else {
+    await fetchHealth()
+  }
 })
 
 onBeforeUnmount(() => {
@@ -383,7 +458,8 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="app-shell">
+  <LoginGate v-if="authChecked && authRequired && !authenticated" @authenticated="onAuthenticated" />
+  <div v-else class="app-shell">
     <header class="topbar">
       <div class="brand">
         <span class="brand-dot" :class="{ active: streamState === 'streaming' }"></span>
@@ -491,6 +567,14 @@ onBeforeUnmount(() => {
           :title="theme === 'light' ? '切换为柔和深色主题' : '切换为明亮浅色主题'"
         >
           {{ theme === 'light' ? '🌙 深色' : '☀ 浅色' }}
+        </button>
+
+        <button
+          v-if="authRequired && authenticated"
+          @click="logout"
+          title="退出登录并清除会话 Cookie"
+        >
+          退出
         </button>
 
         <button

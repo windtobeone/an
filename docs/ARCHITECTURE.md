@@ -56,8 +56,10 @@
 │   ├── cmd/server/main.go       # 服务入口、路由装配、静态资源托管与优雅退出
 │   └── internal/
 │       ├── api/
+│       │   ├── auth.go          # AUTH_TOKEN 认证、HMAC Cookie、防暴力破解限流与 Origin 校验
+│       │   ├── validation.go    # 设备序列号与无线 ADB 目标校验（防 SSRF / 选项注入）
 │       │   ├── handler.go       # REST API 与 WebSocket 网关处理器
-│       │   └── handler_test.go  # API 与协议端到端单元测试
+│       │   └── handler_test.go  # API、鉴权、SSRF 与协议端到端单元测试
 │       ├── config/
 │       │   └── config.go        # 环境变量配置加载
 │       ├── adb/
@@ -86,6 +88,7 @@
 │   │   ├── utils/
 │   │   │   └── inputMapper.ts   # 浏览器键鼠事件到 Android KeyCode / Touch 映射
 │   │   └── components/
+│   │       ├── LoginGate.vue    # 访问令牌解锁页（HttpOnly Cookie 会话，不落 localStorage）
 │   │       ├── StreamStage.vue  # 投屏画布、拖拽上传、粘贴捕获、中央引导与贴边物理键舞台
 │   │       ├── DeviceDock.vue   # 紧邻手机画布的竖排图标物理快捷键条
 │   │       ├── DeviceToolbar.vue# 右侧调试工具栏（APK/文件推送、双向剪贴板与快捷键说明）
@@ -175,14 +178,25 @@
 
 | 方法与路径 | 说明 | 请求体 / 查询参数 | 响应结构 (`application/json`) |
 | :--- | :--- | :--- | :--- |
-| `GET /api/health` | 健康检查与 ADB 服务状态 | 无 | `{"status":"ok","adbVersion":"...","adbSocket":"...","scrcpyVersion":"5.0.1"}` |
-| `GET /api/devices` | 列出当前已接入设备 | 无 | `{"devices":[{"serial":"...","state":"device\|offline\|unauthorized","model":"...","product":"...","transport":"usb\|tcp"}]}` |
-| `POST /api/devices/connect` | 主动连接无线 ADB 设备 | `{"address":"192.168.1.50:5555"}` | `{"ok":true,"message":"connected to 192.168.1.50:5555"}` |
-| `POST /api/devices/disconnect` | 断开无线 ADB 设备 | `{"address":"192.168.1.50:5555"}` | `{"ok":true,"message":"..."}` |
-| `POST /api/devices/{serial}/tcpip` | 为已连接设备开启 TCP/IP 5555 调试 | `{"port":5555}`（可选） | `{"ok":true,"ip":"192.168.1.50","port":5555}` |
-| `GET /api/devices/{serial}/screenshot` | ADB 原生截屏兜底下载 | 无 | `image/png` 二进制流 |
-| `POST /api/devices/{serial}/install` | 上传并安装 APK（`adb install -r -d`） | `multipart/form-data`（字段 `file`，最大 512MB） | `{"ok":true,"filename":"app.apk","output":"Success"}` |
-| `POST /api/devices/{serial}/push` | 推送普通文件至 `/sdcard/Download/` | `multipart/form-data`（字段 `file`，最大 512MB） | `{"ok":true,"remotePath":"/sdcard/Download/...","output":"..."}` |
+| `GET /api/health` | 健康检查（免鉴权；已登录时附带 ADB 详情） | 无 | `{"status":"ok","scrcpyVersion":"5.0.1"}`（已认证时额外返回 `adbVersion`/`adbSocket`） |
+| `GET /api/auth/status` | 查询当前鉴权模式与登录态（免鉴权） | 无 | `{"authRequired":true,"authenticated":false}` |
+| `POST /api/auth/login` | 校验 `AUTH_TOKEN` 并签发 `HttpOnly` 会话 Cookie（按 IP 限流） | `{"token":"..."}` | `{"ok":true}`（失败返回 `401` / 触发限流返回 `429`） |
+| `POST /api/auth/logout` | 清除 `awd_session` 会话 Cookie | 无 | `{"ok":true}` |
+| `GET /api/devices` | 列出当前已接入设备（需鉴权） | 无 | `{"devices":[{"serial":"...","state":"device\|offline\|unauthorized","model":"...","product":"...","transport":"usb\|tcp"}]}` |
+| `POST /api/devices/connect` | 主动连接无线 ADB 设备（需鉴权，内置 SSRF 与参数校验） | `{"address":"192.168.1.50:5555"}` | `{"ok":true,"message":"connected to 192.168.1.50:5555"}` |
+| `POST /api/devices/disconnect` | 断开无线 ADB 设备（需鉴权，校验 `host:port` 格式） | `{"address":"192.168.1.50:5555"}` | `{"ok":true,"message":"..."}` |
+| `POST /api/devices/{serial}/tcpip` | 为已连接设备开启 TCP/IP 5555 调试（需鉴权） | `{"port":5555}`（可选） | `{"ok":true,"ip":"192.168.1.50","port":5555}` |
+| `GET /api/devices/{serial}/screenshot` | ADB 原生截屏兜底下载（需鉴权） | 无 | `image/png` 二进制流 |
+| `POST /api/devices/{serial}/install` | 上传并安装 APK（`adb install -r -d`，需鉴权） | `multipart/form-data`（字段 `file`，最大 512MB） | `{"ok":true,"filename":"app.apk","output":"Success"}` |
+| `POST /api/devices/{serial}/push` | 推送普通文件至 `/sdcard/Download/`（需鉴权） | `multipart/form-data`（字段 `file`，最大 512MB） | `{"ok":true,"remotePath":"/sdcard/Download/...","output":"..."}` |
+
+### 4.1.1 访问鉴权、防 CSWSH 与防 SSRF 规范
+
+- **Fail-Closed 启动**：默认强制要求配置 `AUTH_TOKEN`（长度至少 16 字节），否则拒绝启动；仅当显式设置 `ALLOW_UNAUTHENTICATED=true` 时才允许免鉴权本地调试。
+- **用途绑定会话 Cookie**：`POST /api/auth/login` 使用 `crypto/subtle.ConstantTimeCompare` 校验令牌，签发 `awd_session`（`HttpOnly; SameSite=Strict; Path=/`，HTTPS 下自动加 `Secure`），签名采用独立域隔离密钥 `HMAC-SHA256(AUTH_TOKEN, "awd-session-cookie-v1")`，有效期 24 小时；REST 与 WebSocket 同时支持 Cookie 与 `Authorization: Bearer <AUTH_TOKEN>`。
+- **登录暴力破解防护**：按真实客户端 IP 限流（5 分钟窗口最多 10 次失败，有界内存容量 1024 条目 + TTL 淘汰）；解析 `X-Forwarded-For` 时从右向左仅剥离 `TRUSTED_PROXY_CIDRS` 内可信代理。
+- **严格 WebSocket `CheckOrigin`**：拒绝非同源 `Origin`（仅允许与当前请求 `Host` 同源或显式列入 `ALLOWED_ORIGINS`），彻底阻断跨站 WebSocket 劫持（CSWSH）。
+- **防 SSRF 与 CLI 选项注入**：`/api/devices/connect` 与 `disconnect` 强制 `host:port` 格式、禁止前导 `-` 及控制字符；`connect` 解析目标 IP（含 IPv4-mapped IPv6 `Unmap`），拦截回环（`127.0.0.0/8`、`::1`）、链路本地/云元数据（`169.254.0.0/16`、`fe80::/10`）、组播/未指定地址及 `localhost`/`host.docker.internal`，默认仅放行私网 LAN + Tailscale CGNAT + IPv6 ULA（可通过 `ADB_CONNECT_ALLOW_CIDRS` 自定义）。
 
 错误统一格式（HTTP 4xx/5xx）：
 ```json
@@ -282,6 +296,11 @@
 | 变量名 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `PORT` | `8080` | Go HTTP/WS 服务监听端口 |
+| `AUTH_TOKEN` | 必填（>=16 字节） | 访问鉴权口令（未配置且未开启 `ALLOW_UNAUTHENTICATED=true` 时拒绝启动） |
+| `ALLOW_UNAUTHENTICATED` | `false` | 显式设为 `true` 才允许免鉴权模式（仅限隔离本地开发） |
+| `ALLOWED_ORIGINS` | 空 | 逗号分隔的额外 WebSocket/CORS 允许来源白名单（如 `https://adb.example.com`） |
+| `TRUSTED_PROXY_CIDRS` | 私网与回环 CIDR | 解析 `X-Forwarded-For` / `X-Forwarded-Proto` 时可信反向代理网段 |
+| `ADB_CONNECT_ALLOW_CIDRS` | 私网/Tailscale/ULA | 允许 `/api/devices/connect` 连接的目标设备网段白名单 |
 | `ADB_SERVER_SOCKET` | 空 | 如配置 `tcp:host.docker.internal:5037`，则复用宿主机 `adb server` |
 | `ADB_CONNECT_ADDR` | 空 | 启动时自动 `adb connect` 的目标（如 `192.168.1.50:5555`） |
 | `SCRCPY_SERVER_PATH` | `/app/scrcpy-server.jar` | `scrcpy-server` 二进制/JAR 路径 |

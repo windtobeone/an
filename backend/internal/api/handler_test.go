@@ -77,7 +77,14 @@ func TestHealthAndDevicesEndpoints(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cfg := config.Config{StaticDir: staticDir, DefaultMaxSize: 1080, DefaultBitRate: 4000000, DefaultMaxFPS: 60}
+	cfg := config.Config{
+		StaticDir:            staticDir,
+		AllowUnauthenticated: true,
+		ADBConnectAllowCIDRs: []string{"192.168.0.0/16", "10.0.0.0/8"},
+		DefaultMaxSize:       1080,
+		DefaultBitRate:       4000000,
+		DefaultMaxFPS:        60,
+	}
 	fake := &fakeADB{devices: []adb.Device{{Serial: "abc123", State: "device", Model: "23049RAD8C", Transport: "usb"}}}
 	h := NewHandler(cfg, fake, scrcpy.NewSessionManager(nil, "", scrcpy.StreamParams{}))
 	srv := h.Routes()
@@ -138,7 +145,12 @@ func TestParseDevicesOutput(t *testing.T) {
 }
 
 func TestInstallAPKAndPushFileEndpoints(t *testing.T) {
-	cfg := config.Config{DefaultMaxSize: 1080, DefaultBitRate: 4000000, DefaultMaxFPS: 60}
+	cfg := config.Config{
+		AllowUnauthenticated: true,
+		DefaultMaxSize:       1080,
+		DefaultBitRate:       4000000,
+		DefaultMaxFPS:        60,
+	}
 	fake := &fakeADB{}
 	srv := NewHandler(cfg, fake, scrcpy.NewSessionManager(nil, "", scrcpy.StreamParams{})).Routes()
 
@@ -182,6 +194,155 @@ func TestInstallAPKAndPushFileEndpoints(t *testing.T) {
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || fake.lastPushRemote != "/sdcard/Download/notes.txt" {
 		t.Fatalf("push failed: code=%d remote=%q body=%s", rec.Code, fake.lastPushRemote, rec.Body.String())
+	}
+}
+
+func TestAuthGuardLoginCookieOriginAndRateLimit(t *testing.T) {
+	const testToken = "test-super-secret-token-123456"
+	cfg := config.Config{
+		AuthToken:            testToken,
+		TrustedProxyCIDRs:    []string{"127.0.0.1/32"},
+		ADBConnectAllowCIDRs: []string{"192.168.0.0/16"},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid config failed validation: %v", err)
+	}
+	if err := (config.Config{}).Validate(); err == nil {
+		t.Fatalf("expected empty config without ALLOW_UNAUTHENTICATED to fail closed")
+	}
+
+	fake := &fakeADB{devices: []adb.Device{{Serial: "abc123", State: "device"}}}
+	h := NewHandler(cfg, fake, scrcpy.NewSessionManager(nil, "", scrcpy.StreamParams{}))
+	srv := h.Routes()
+
+	// Unauthenticated /api/devices must return 401
+	req := httptest.NewRequest(http.MethodGet, "/api/devices", nil)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauth /api/devices, got %d", rec.Code)
+	}
+
+	// Unauthenticated /api/health returns 200 without leaking adbSocket
+	req = httptest.NewRequest(http.MethodGet, "/api/health", nil)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "adbSocket") {
+		t.Fatalf("unexpected unauth health: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Bearer token works
+	req = httptest.NewRequest(http.MethodGet, "/api/devices", nil)
+	req.Header.Set("Authorization", "Bearer "+testToken)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 with bearer token, got %d", rec.Code)
+	}
+
+	// Login issues HttpOnly SameSite=Strict cookie
+	req = httptest.NewRequest(http.MethodPost, "/api/auth/login", bytes.NewBufferString(`{"token":"`+testToken+`"}`))
+	req.RemoteAddr = "127.0.0.1:43210"
+	req.Header.Set("X-Forwarded-Proto", "https")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("login failed: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	cookies := rec.Result().Cookies()
+	if len(cookies) == 0 || cookies[0].Name != sessionCookieName || !cookies[0].HttpOnly || !cookies[0].Secure || cookies[0].SameSite != http.SameSiteStrictMode {
+		t.Fatalf("unexpected session cookie: %+v", cookies)
+	}
+
+	// Cookie authenticates subsequent API call
+	req = httptest.NewRequest(http.MethodGet, "/api/devices", nil)
+	req.AddCookie(cookies[0])
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 with session cookie, got %d", rec.Code)
+	}
+
+	// WebSocket Origin check blocks cross-origin CSWSH and permits same-origin
+	evilReq := httptest.NewRequest(http.MethodGet, "/ws/stream/abc123", nil)
+	evilReq.Host = "192.168.1.10:18443"
+	evilReq.Header.Set("Origin", "https://evil.example.com")
+	if h.upgrader.CheckOrigin(evilReq) {
+		t.Fatalf("expected cross-origin WS upgrade to be rejected")
+	}
+
+	sameReq := httptest.NewRequest(http.MethodGet, "/ws/stream/abc123", nil)
+	sameReq.Host = "192.168.1.10:18443"
+	sameReq.Header.Set("Origin", "https://192.168.1.10:18443")
+	if !h.upgrader.CheckOrigin(sameReq) {
+		t.Fatalf("expected same-origin WS upgrade to be allowed")
+	}
+
+	// Rate limiter locks out after 10 failures; XFF parsed right-to-left (spoofed leftmost IP ignored)
+	for i := 0; i < loginMaxFailures; i++ {
+		badReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", bytes.NewBufferString(`{"token":"wrong"}`))
+		badReq.RemoteAddr = "127.0.0.1:50000"
+		badReq.Header.Set("X-Forwarded-For", "1.2.3."+string(rune('1'+i%9))+", 203.0.113.9")
+		badRec := httptest.NewRecorder()
+		srv.ServeHTTP(badRec, badReq)
+		if badRec.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: expected 401, got %d", i, badRec.Code)
+		}
+	}
+	lockedReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", bytes.NewBufferString(`{"token":"`+testToken+`"}`))
+	lockedReq.RemoteAddr = "127.0.0.1:50001"
+	lockedReq.Header.Set("X-Forwarded-For", "9.9.9.9, 203.0.113.9")
+	lockedRec := httptest.NewRecorder()
+	srv.ServeHTTP(lockedRec, lockedReq)
+	if lockedRec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 after brute-force lockout, got %d", lockedRec.Code)
+	}
+}
+
+func TestSSRFAndOptionInjectionValidation(t *testing.T) {
+	cfg := config.Config{
+		AllowUnauthenticated: true,
+		ADBConnectAllowCIDRs: []string{"192.168.0.0/16", "10.0.0.0/8", "100.64.0.0/10"},
+	}
+	fake := &fakeADB{}
+	srv := NewHandler(cfg, fake, scrcpy.NewSessionManager(nil, "", scrcpy.StreamParams{})).Routes()
+
+	blocked := []string{
+		"127.0.0.1:5555",
+		"[::1]:5555",
+		"[::ffff:127.0.0.1]:5555",
+		"169.254.169.254:80",
+		"[::ffff:169.254.169.254]:80",
+		"localhost:5555",
+		"host.docker.internal:5037",
+		"8.8.8.8:5555",
+		"-s:5555",
+		"--help",
+		"192.168.1.50:99999",
+	}
+	for _, addr := range blocked {
+		req := httptest.NewRequest(http.MethodPost, "/api/devices/connect", bytes.NewBufferString(`{"address":"`+addr+`"}`))
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for blocked address %q, got %d (%s)", addr, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Valid private LAN device allowed
+	req := httptest.NewRequest(http.MethodPost, "/api/devices/connect", bytes.NewBufferString(`{"address":"192.168.1.50:5555"}`))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid LAN address, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// Option-like serial rejected
+	req = httptest.NewRequest(http.MethodGet, "/api/devices/-badserial/screenshot", nil)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for option-like serial, got %d", rec.Code)
 	}
 }
 
