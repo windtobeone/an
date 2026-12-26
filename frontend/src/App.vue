@@ -38,6 +38,7 @@ const autoSyncClipboard = ref(window.isSecureContext)
 const uploading = ref(false)
 const showLogcat = ref(false)
 const showSettings = ref(false)
+const showTools = ref(false)
 function readStoredTheme(): 'light' | 'dark' {
   try {
     return localStorage.getItem('awd-theme') === 'dark' ? 'dark' : 'light'
@@ -118,6 +119,7 @@ function clearSessionState() {
   stopStream()
   showLogcat.value = false
   showSettings.value = false
+  showTools.value = false
   devices.value = []
   selectedSerial.value = ''
   deviceName.value = ''
@@ -552,131 +554,162 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="controls-row">
-        <select v-model="selectedSerial" class="select-input" title="选择 Android 设备">
-          <option value="" disabled>选择 Android 设备</option>
-          <option v-for="d in devices" :key="d.serial" :value="d.serial">
-            {{ d.model || d.serial }} ({{ d.serial }}) [{{ d.state }}]
-          </option>
-        </select>
-        <button @click="refreshDevices()">刷新</button>
-
-        <div ref="settingsWrapRef" class="settings-wrap">
+        <div class="primary-controls">
+          <span class="brand-dot mobile-dot" :class="{ active: streamState === 'streaming' }"></span>
+          <select v-model="selectedSerial" class="select-input" title="选择 Android 设备">
+            <option value="" disabled>选择 Android 设备</option>
+            <option v-for="d in devices" :key="d.serial" :value="d.serial">
+              {{ d.model || d.serial }} ({{ d.serial }}) [{{ d.state }}]
+            </option>
+          </select>
+          <button class="btn-refresh" @click="refreshDevices()" title="刷新设备列表">刷新</button>
           <button
-            :class="{ 'btn-active': showSettings }"
-            @click.stop="showSettings = !showSettings"
-            title="无线 ADB 与画面参数设置"
+            v-if="!isStreaming && !isReconnecting"
+            class="btn-start mobile-only"
+            :disabled="!selectedSerial"
+            @click="startStream"
           >
-            ⚙ 连接与画质 ({{ maxSize }}p)
+            开始
           </button>
-
-          <div v-if="showSettings" class="settings-popover" @click.stop>
-            <div class="popover-section">
-              <div class="popover-title">无线 ADB 连接</div>
-              <div class="inline-group">
-                <input
-                  v-model="wirelessAddr"
-                  class="text-input"
-                  placeholder="192.168.x.x:5555"
-                  @keydown.enter="connectWireless"
-                />
-                <button @click="connectWireless">连接</button>
-              </div>
-              <button
-                v-if="selectedDevice && selectedDevice.transport === 'usb' && selectedDevice.state === 'device'"
-                class="full-btn"
-                @click="enableTCPIP"
-              >
-                将当前 USB 设备切为无线 5555
-              </button>
-              <button
-                v-if="selectedDevice && selectedDevice.transport === 'tcp'"
-                class="full-btn btn-danger-outline"
-                @click="disconnectWireless(selectedDevice.serial)"
-              >
-                断开当前无线设备 ({{ selectedDevice.serial }})
-              </button>
-            </div>
-
-            <div class="popover-section">
-              <div class="popover-title">视频流与解码设置</div>
-              <div class="grid-2">
-                <label class="field">
-                  <span>分辨率上限</span>
-                  <select v-model.number="maxSize" @change="applyStreamConfig">
-                    <option :value="720">720p</option>
-                    <option :value="1080">1080p</option>
-                    <option :value="1440">1440p</option>
-                  </select>
-                </label>
-                <label class="field">
-                  <span>视频码率</span>
-                  <select v-model.number="bitRate" @change="applyStreamConfig">
-                    <option :value="2000000">2 Mbps</option>
-                    <option :value="4000000">4 Mbps</option>
-                    <option :value="8000000">8 Mbps</option>
-                  </select>
-                </label>
-                <label class="field">
-                  <span>最大帧率</span>
-                  <select v-model.number="maxFps" @change="applyStreamConfig">
-                    <option :value="30">30 FPS</option>
-                    <option :value="60">60 FPS</option>
-                  </select>
-                </label>
-                <label class="field">
-                  <span>视频解码器</span>
-                  <select v-model="preferredDecoder">
-                    <option value="auto">自动解码</option>
-                    <option value="webcodecs" :disabled="!webCodecsSupported">
-                      {{ webCodecsSupported ? 'WebCodecs' : 'WebCodecs (需HTTPS)' }}
-                    </option>
-                    <option value="mse">MSE (HTTP)</option>
-                  </select>
-                </label>
-              </div>
-              <label class="reconnect-toggle">
-                <input v-model="autoReconnect" type="checkbox" />
-                <span>USB 插拔或断线后自动重连</span>
-              </label>
-            </div>
-          </div>
+          <button v-else class="btn-stop mobile-only" @click="stopStream">
+            {{ isReconnecting ? '取消' : '停止' }}
+          </button>
         </div>
 
-        <button
-          :disabled="!selectedSerial"
-          :class="{ 'btn-active': showLogcat }"
-          @click="showLogcat = !showLogcat"
-          title="展开/收起实时 Logcat 面板"
-        >
-          {{ showLogcat ? '收起 Logcat' : '实时 Logcat' }}
-        </button>
+        <div class="secondary-controls">
+          <div ref="settingsWrapRef" class="settings-wrap">
+            <button
+              :class="{ 'btn-active': showSettings }"
+              @click.stop="showSettings = !showSettings; showTools = false"
+              title="无线 ADB 与画面参数设置"
+            >
+              <span class="desktop-label">⚙ 连接与画质 ({{ maxSize }}p)</span>
+              <span class="mobile-label">⚙ 设置</span>
+            </button>
 
-        <button
-          @click="toggleTheme"
-          :title="theme === 'light' ? '切换为柔和深色主题' : '切换为明亮浅色主题'"
-        >
-          {{ theme === 'light' ? '🌙 深色' : '☀ 浅色' }}
-        </button>
+            <div v-if="showSettings" class="settings-popover" @click.stop>
+              <div class="popover-section">
+                <div class="popover-title">无线 ADB 连接</div>
+                <div class="inline-group">
+                  <input
+                    v-model="wirelessAddr"
+                    class="text-input"
+                    placeholder="192.168.x.x:5555"
+                    @keydown.enter="connectWireless"
+                  />
+                  <button @click="connectWireless">连接</button>
+                </div>
+                <button
+                  v-if="selectedDevice && selectedDevice.transport === 'usb' && selectedDevice.state === 'device'"
+                  class="full-btn"
+                  @click="enableTCPIP"
+                >
+                  将当前 USB 设备切为无线 5555
+                </button>
+                <button
+                  v-if="selectedDevice && selectedDevice.transport === 'tcp'"
+                  class="full-btn btn-danger-outline"
+                  @click="disconnectWireless(selectedDevice.serial)"
+                >
+                  断开当前无线设备 ({{ selectedDevice.serial }})
+                </button>
+              </div>
 
-        <button
-          v-if="authRequired && authenticated"
-          @click="logout"
-          title="退出登录并清除会话 Cookie"
-        >
-          退出
-        </button>
+              <div class="popover-section">
+                <div class="popover-title">视频流与解码设置</div>
+                <div class="grid-2">
+                  <label class="field">
+                    <span>分辨率上限</span>
+                    <select v-model.number="maxSize" @change="applyStreamConfig">
+                      <option :value="720">720p</option>
+                      <option :value="1080">1080p</option>
+                      <option :value="1440">1440p</option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>视频码率</span>
+                    <select v-model.number="bitRate" @change="applyStreamConfig">
+                      <option :value="2000000">2 Mbps</option>
+                      <option :value="4000000">4 Mbps</option>
+                      <option :value="8000000">8 Mbps</option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>最大帧率</span>
+                    <select v-model.number="maxFps" @change="applyStreamConfig">
+                      <option :value="30">30 FPS</option>
+                      <option :value="60">60 FPS</option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>视频解码器</span>
+                    <select v-model="preferredDecoder">
+                      <option value="auto">自动解码</option>
+                      <option value="webcodecs" :disabled="!webCodecsSupported">
+                        {{ webCodecsSupported ? 'WebCodecs' : 'WebCodecs (需HTTPS)' }}
+                      </option>
+                      <option value="mse">MSE (HTTP)</option>
+                    </select>
+                  </label>
+                </div>
+                <label class="reconnect-toggle">
+                  <input v-model="autoReconnect" type="checkbox" />
+                  <span>USB 插拔或断线后自动重连</span>
+                </label>
+              </div>
+            </div>
+          </div>
 
-        <button
-          v-if="!isStreaming && !isReconnecting"
-          class="btn-start"
-          :disabled="!selectedSerial"
-          @click="startStream"
-        >
-          开始投屏
-        </button>
-        <button v-else class="btn-stop" @click="stopStream">
-          {{ isReconnecting ? '取消重连' : '停止投屏' }}
-        </button>
+          <button
+            class="mobile-only"
+            :class="{ 'btn-active': showTools }"
+            @click="showTools = !showTools; showSettings = false"
+            title="文本发送、剪贴板与 APK 推送工具"
+          >
+            🧰 工具
+          </button>
+
+          <button
+            :disabled="!selectedSerial"
+            :class="{ 'btn-active': showLogcat }"
+            @click="showLogcat = !showLogcat; showTools = false"
+            title="展开/收起实时 Logcat 面板"
+          >
+            <span class="desktop-label">{{ showLogcat ? '收起 Logcat' : '实时 Logcat' }}</span>
+            <span class="mobile-label">日志</span>
+          </button>
+
+          <button
+            @click="toggleTheme"
+            :title="theme === 'light' ? '切换为柔和深色主题' : '切换为明亮浅色主题'"
+          >
+            <span class="desktop-label">{{ theme === 'light' ? '🌙 深色' : '☀ 浅色' }}</span>
+            <span class="mobile-label">{{ theme === 'light' ? '🌙' : '☀' }}</span>
+          </button>
+
+          <button
+            v-if="authRequired && authenticated"
+            @click="logout"
+            title="退出登录并清除会话 Cookie"
+          >
+            退出
+          </button>
+
+          <span v-if="width > 0" class="badge mobile-meta-badge">{{ fps }} FPS</span>
+          <span v-else class="badge mobile-meta-badge" :class="activeDecoder">{{ activeDecoder.toUpperCase() }}</span>
+
+          <button
+            v-if="!isStreaming && !isReconnecting"
+            class="btn-start desktop-only"
+            :disabled="!selectedSerial"
+            @click="startStream"
+          >
+            开始投屏
+          </button>
+          <button v-else class="btn-stop desktop-only" @click="stopStream">
+            {{ isReconnecting ? '取消重连' : '停止投屏' }}
+          </button>
+        </div>
       </div>
     </header>
 
@@ -708,10 +741,12 @@ onBeforeUnmount(() => {
           :device-clipboard="deviceClipboard"
           :auto-sync-clipboard="autoSyncClipboard"
           :uploading="uploading"
+          :mobile-open="showTools"
           @control="sendControl"
           @upload-file="handleFileUpload"
           @update:auto-sync-clipboard="autoSyncClipboard = $event"
           @copy-device-clipboard="copyDeviceClipboard"
+          @close="showTools = false"
         />
       </main>
       <LogcatPanel :serial="selectedSerial" :visible="showLogcat" @close="showLogcat = false" />
@@ -722,6 +757,7 @@ onBeforeUnmount(() => {
 <style scoped>
 .app-shell {
   height: 100vh;
+  height: 100dvh;
   width: 100%;
   overflow: hidden;
   display: flex;
@@ -791,11 +827,20 @@ onBeforeUnmount(() => {
   border-color: var(--badge-mse-border);
 }
 
-.controls-row {
+.controls-row,
+.primary-controls,
+.secondary-controls {
   display: flex;
   align-items: center;
   gap: 8px;
   flex-shrink: 0;
+}
+
+.mobile-only,
+.mobile-dot,
+.mobile-label,
+.mobile-meta-badge {
+  display: none;
 }
 
 .select-input {
@@ -986,5 +1031,101 @@ button:disabled {
   min-width: 0;
   min-height: 0;
   display: flex;
+  position: relative;
+}
+
+@media (max-width: 900px) {
+  .topbar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+    padding: 8px 10px;
+  }
+
+  .brand,
+  .desktop-only,
+  .desktop-label {
+    display: none;
+  }
+
+  .mobile-only,
+  .mobile-dot,
+  .mobile-label,
+  .mobile-meta-badge {
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .controls-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+    width: 100%;
+  }
+
+  .primary-controls {
+    width: 100%;
+    gap: 6px;
+  }
+
+  .primary-controls .select-input {
+    flex: 1;
+    min-width: 0;
+    max-width: none;
+    height: 34px;
+    font-size: 13px;
+  }
+
+  .primary-controls button {
+    height: 34px;
+    padding: 0 11px;
+    font-size: 13px;
+  }
+
+  .secondary-controls {
+    width: 100%;
+    gap: 6px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .secondary-controls::-webkit-scrollbar {
+    display: none;
+  }
+
+  .secondary-controls button {
+    height: 30px;
+    padding: 0 9px;
+    font-size: 12px;
+    flex-shrink: 0;
+  }
+
+  .mobile-meta-badge {
+    margin-left: auto;
+    flex-shrink: 0;
+  }
+
+  .settings-popover {
+    position: fixed;
+    top: 86px;
+    left: 10px;
+    right: 10px;
+    width: auto;
+    max-height: calc(100dvh - 102px);
+    overflow-y: auto;
+  }
+
+  .settings-popover input,
+  .settings-popover select {
+    font-size: 16px;
+  }
+
+  .toast {
+    top: auto;
+    bottom: calc(68px + env(safe-area-inset-bottom, 0px));
+    left: 12px;
+    right: 12px;
+    max-width: none;
+  }
 }
 </style>

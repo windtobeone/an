@@ -8,6 +8,7 @@ defineProps<{
   deviceClipboard: string
   autoSyncClipboard: boolean
   uploading: boolean
+  mobileOpen?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -15,6 +16,7 @@ const emit = defineEmits<{
   (e: 'upload-file', file: File): void
   (e: 'update:autoSyncClipboard', val: boolean): void
   (e: 'copy-device-clipboard'): void
+  (e: 'close'): void
 }>()
 
 const textInput = ref('')
@@ -43,7 +45,12 @@ function onFileChange(e: Event) {
 </script>
 
 <template>
-  <aside class="toolbar">
+  <div v-if="mobileOpen" class="toolbar-backdrop" @click="emit('close')"></div>
+  <aside class="toolbar" :class="{ 'mobile-open': mobileOpen }">
+    <div class="mobile-sheet-header">
+      <strong>调试工具（APK / 文本 / 剪贴板）</strong>
+      <button class="sheet-close-btn" type="button" @click="emit('close')">关闭</button>
+    </div>
     <div class="panel-group">
       <div class="group-title">APK 安装与文件推送</div>
       <input ref="fileInputRef" type="file" class="hidden-input" @change="onFileChange" />
@@ -232,5 +239,60 @@ button:disabled {
   font-size: 11.5px;
   color: var(--text-muted);
   line-height: 1.6;
+}
+
+.toolbar-backdrop,
+.mobile-sheet-header {
+  display: none;
+}
+
+@media (max-width: 900px) {
+  .toolbar-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 50;
+    background: rgba(15, 23, 42, 0.48);
+  }
+
+  .toolbar {
+    display: none;
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    width: 100%;
+    max-height: 78dvh;
+    z-index: 55;
+    border-left: none;
+    border-top: 1px solid var(--border-strong);
+    border-radius: 18px 18px 0 0;
+    box-shadow: 0 -12px 36px rgba(0, 0, 0, 0.28);
+    padding: 12px 14px calc(16px + env(safe-area-inset-bottom, 0px));
+    gap: 14px;
+  }
+
+  .toolbar.mobile-open {
+    display: flex;
+  }
+
+  .mobile-sheet-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--border-subtle);
+    font-size: 13.5px;
+    color: var(--text-primary);
+  }
+
+  .sheet-close-btn {
+    padding: 4px 10px;
+    font-size: 12px;
+  }
+
+  .text-box {
+    font-size: 16px;
+  }
 }
 </style>

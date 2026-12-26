@@ -164,5 +164,39 @@ svg {
   background: var(--border-strong);
   margin: 2px 0;
 }
+
+@media (max-width: 900px) {
+  .device-dock {
+    flex-direction: row;
+    width: 100%;
+    max-width: 100%;
+    max-height: none;
+    justify-content: flex-start;
+    overflow-x: auto;
+    overflow-y: hidden;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    padding: 6px 8px;
+    gap: 6px;
+    border-radius: 12px;
+  }
+
+  .device-dock::-webkit-scrollbar {
+    display: none;
+  }
+
+  button {
+    width: 40px;
+    height: 40px;
+    flex-shrink: 0;
+  }
+
+  .divider {
+    width: 1px;
+    height: 22px;
+    margin: 0 2px;
+    flex-shrink: 0;
+  }
+}
 </style>
 

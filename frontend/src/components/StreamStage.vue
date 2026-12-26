@@ -26,6 +26,7 @@ const emit = defineEmits<{
 }>()
 
 const stageWrapRef = ref<HTMLElement | null>(null)
+const dockWrapRef = ref<HTMLElement | null>(null)
 const pasteCatcherRef = ref<HTMLTextAreaElement | null>(null)
 const mediaHostRef = ref<HTMLElement | null>(null)
 const decoderError = ref('')
@@ -34,15 +35,29 @@ const activeTouchId = ref<number | null>(null)
 const isPinching = ref(false)
 const pinchPoint = ref<{ x: number; y: number } | null>(null)
 const isDraggingFile = ref(false)
+const stageAvailSize = ref<{ w: number; h: number }>({ w: 0, h: 0 })
+
 let dragDepth = 0
 let wheelPinching = false
 const wheelPinchTimers: number[] = []
 let lastPointerPos = { x: 0.5, y: 0.5 }
+let lastPointerType = 'mouse'
+
+interface ActiveTouchState {
+  slot: number
+  scrcpyId: number
+  x: number
+  y: number
+}
+
+const activeTouches = new Map<number, ActiveTouchState>()
 
 const POINTER_PRIMARY = -2
 const POINTER_VIRTUAL = -3
+const MAX_MULTI_TOUCH_SLOTS = 10
 
 let adapter: VideoDecoderAdapter | null = null
+let resizeObserver: ResizeObserver | null = null
 let frameCounter = 0
 let fpsTimer: number | null = null
 let lastKeyframeReqMs = 0
@@ -64,11 +79,48 @@ const effectiveDecoderKind = computed<DecoderKind>(() => {
   return canUseWebCodecs() ? 'webcodecs' : 'mse'
 })
 
-const aspectRatioStyle = computed(() => {
-  if (props.width > 0 && props.height > 0) {
-    return { aspectRatio: `${props.width} / ${props.height}` }
+function updateStageAvailSize() {
+  const wrap = stageWrapRef.value
+  if (!wrap) return
+  const style = window.getComputedStyle(wrap)
+  const padX = (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0)
+  const padY = (parseFloat(style.paddingTop) || 0) + (parseFloat(style.paddingBottom) || 0)
+  const gap = parseFloat(style.gap) || 12
+  const isColumn = style.flexDirection === 'column'
+
+  let availW = wrap.clientWidth - padX
+  let availH = wrap.clientHeight - padY
+
+  const dock = dockWrapRef.value
+  if (dock) {
+    if (isColumn) {
+      availH -= dock.offsetHeight + gap
+    } else {
+      availW -= dock.offsetWidth + gap
+    }
   }
-  return { aspectRatio: '9 / 20' }
+
+  stageAvailSize.value = {
+    w: Math.max(0, Math.floor(availW)),
+    h: Math.max(0, Math.floor(availH))
+  }
+}
+
+const phoneFrameStyle = computed(() => {
+  const ratio = props.width > 0 && props.height > 0 ? props.width / props.height : 9 / 20
+  const { w: availW, h: availH } = stageAvailSize.value
+  if (availW > 40 && availH > 40) {
+    const availRatio = availW / availH
+    if (availRatio > ratio) {
+      const h = Math.floor(availH)
+      const w = Math.max(1, Math.floor(h * ratio))
+      return { width: `${w}px`, height: `${h}px` }
+    }
+    const w = Math.floor(availW)
+    const h = Math.max(1, Math.floor(w / ratio))
+    return { width: `${w}px`, height: `${h}px` }
+  }
+  return { aspectRatio: `${props.width || 9} / ${props.height || 20}` }
 })
 
 function setupDecoder() {
@@ -138,18 +190,46 @@ function emitPinchTouch(action: 'down' | 'move' | 'up', x: number, y: number) {
   })
 }
 
+function allocateTouchSlot(): number {
+  const used = new Set<number>()
+  for (const t of activeTouches.values()) {
+    used.add(t.slot)
+  }
+  for (let i = 0; i < MAX_MULTI_TOUCH_SLOTS; i++) {
+    if (!used.has(i)) return i
+  }
+  return -1
+}
+
 function onPointerDown(e: PointerEvent) {
-  if (e.button !== 0 && e.pointerType === 'mouse') return
+  lastPointerType = e.pointerType || 'mouse'
+  if (e.pointerType === 'mouse' && e.button !== 0) return
   const rect = getMediaRect()
   if (!rect) return
 
-  stageWrapRef.value?.focus()
-  ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
-  activePointerDown.value = true
-  activeTouchId.value = e.pointerId
+  stageWrapRef.value?.focus({ preventScroll: true })
+  try {
+    ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
+  } catch {
+    // Ignore pointer capture rejection on transient touch events
+  }
 
   const { x, y } = normalizePointerPosition(e.clientX, e.clientY, rect)
   lastPointerPos = { x, y }
+
+  // Mobile / tablet touch & pen: native multi-touch passthrough (up to 10 simultaneous fingers).
+  if (e.pointerType !== 'mouse') {
+    const slot = allocateTouchSlot()
+    if (slot < 0) return
+    const scrcpyId = slot === 0 ? POINTER_PRIMARY : slot
+    activeTouches.set(e.pointerId, { slot, scrcpyId, x, y })
+    emit('control', { type: 'touch', action: 'down', x, y, pointerId: scrcpyId, buttons: 0 })
+    return
+  }
+
+  activePointerDown.value = true
+  activeTouchId.value = e.pointerId
+
   if (e.ctrlKey || e.altKey) {
     isPinching.value = true
     pinchPoint.value = { x, y }
@@ -162,9 +242,20 @@ function onPointerDown(e: PointerEvent) {
 }
 
 function onPointerMove(e: PointerEvent) {
-  if (!activePointerDown.value || activeTouchId.value !== e.pointerId) return
   const rect = getMediaRect()
   if (!rect) return
+
+  if (e.pointerType !== 'mouse') {
+    const entry = activeTouches.get(e.pointerId)
+    if (!entry) return
+    const { x, y } = normalizePointerPosition(e.clientX, e.clientY, rect)
+    entry.x = x
+    entry.y = y
+    emit('control', { type: 'touch', action: 'move', x, y, pointerId: entry.scrcpyId, buttons: 0 })
+    return
+  }
+
+  if (!activePointerDown.value || activeTouchId.value !== e.pointerId) return
   const { x, y } = normalizePointerPosition(e.clientX, e.clientY, rect)
   lastPointerPos = { x, y }
   if (isPinching.value) {
@@ -176,6 +267,16 @@ function onPointerMove(e: PointerEvent) {
 }
 
 function onPointerUp(e: PointerEvent) {
+  if (e.pointerType !== 'mouse') {
+    const entry = activeTouches.get(e.pointerId)
+    if (!entry) return
+    activeTouches.delete(e.pointerId)
+    const rect = getMediaRect()
+    const pos = rect ? normalizePointerPosition(e.clientX, e.clientY, rect) : { x: entry.x, y: entry.y }
+    emit('control', { type: 'touch', action: 'up', x: pos.x, y: pos.y, pointerId: entry.scrcpyId, buttons: 0 })
+    return
+  }
+
   if (!activePointerDown.value || activeTouchId.value !== e.pointerId) return
   activePointerDown.value = false
   activeTouchId.value = null
@@ -187,7 +288,6 @@ function onPointerUp(e: PointerEvent) {
     return
   }
   const { x, y } = normalizePointerPosition(e.clientX, e.clientY, rect)
-  lastPointerPos = { x, y }
   if (isPinching.value) {
     emitPinchTouch('up', x, y)
     isPinching.value = false
@@ -197,7 +297,26 @@ function onPointerUp(e: PointerEvent) {
   }
 }
 
+function onLostPointerCapture(e: PointerEvent) {
+  if (e.pointerType !== 'mouse') {
+    const entry = activeTouches.get(e.pointerId)
+    if (entry) {
+      activeTouches.delete(e.pointerId)
+      emit('control', { type: 'touch', action: 'up', x: entry.x, y: entry.y, pointerId: entry.scrcpyId, buttons: 0 })
+    }
+    return
+  }
+  releaseStuckPointer()
+}
+
 function releaseStuckPointer() {
+  if (activeTouches.size > 0) {
+    for (const entry of activeTouches.values()) {
+      emit('control', { type: 'touch', action: 'up', x: entry.x, y: entry.y, pointerId: entry.scrcpyId, buttons: 0 })
+    }
+    activeTouches.clear()
+  }
+
   if (!activePointerDown.value) return
   activePointerDown.value = false
   activeTouchId.value = null
@@ -227,8 +346,11 @@ function clearWheelPinchTimers() {
 
 function onContextMenu(e: MouseEvent) {
   e.preventDefault()
-  // Right click maps to Android Back
-  emit('control', { type: 'action', name: 'back' })
+  // Only map desktop right-click to Android Back; mobile long-press stays on the remote device.
+  const ptrType = (e as PointerEvent).pointerType || lastPointerType
+  if (ptrType === 'mouse' && activeTouches.size === 0) {
+    emit('control', { type: 'action', name: 'back' })
+  }
 }
 
 function onWheel(e: WheelEvent) {
@@ -384,6 +506,15 @@ watch(effectiveDecoderKind, () => {
 
 onMounted(() => {
   setupDecoder()
+  updateStageAvailSize()
+  if (typeof ResizeObserver !== 'undefined') {
+    resizeObserver = new ResizeObserver(() => {
+      updateStageAvailSize()
+    })
+    if (stageWrapRef.value) resizeObserver.observe(stageWrapRef.value)
+    if (dockWrapRef.value) resizeObserver.observe(dockWrapRef.value)
+  }
+  window.addEventListener('resize', updateStageAvailSize)
   window.addEventListener('blur', releaseStuckPointer)
   fpsTimer = window.setInterval(() => {
     emit('fps-update', frameCounter)
@@ -392,6 +523,9 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  resizeObserver?.disconnect()
+  resizeObserver = null
+  window.removeEventListener('resize', updateStageAvailSize)
   window.removeEventListener('blur', releaseStuckPointer)
   clearWheelPinchTimers()
   releaseStuckPointer()
@@ -429,52 +563,56 @@ defineExpose({ feedVideoPacket, onSessionResize })
       @paste="onPaste"
       @input="onPasteCatcherInput"
     ></textarea>
-    <div
-      class="phone-frame"
-      :style="aspectRatioStyle"
-      @pointerdown="onPointerDown"
-      @pointermove="onPointerMove"
-      @pointerup="onPointerUp"
-      @pointercancel="onPointerUp"
-      @lostpointercapture="releaseStuckPointer"
-      @contextmenu="onContextMenu"
-      @wheel="onWheel"
-    >
-      <div ref="mediaHostRef" class="media-host"></div>
+    <div class="stage-canvas-slot">
+      <div
+        class="phone-frame"
+        :style="phoneFrameStyle"
+        @pointerdown="onPointerDown"
+        @pointermove="onPointerMove"
+        @pointerup="onPointerUp"
+        @pointercancel="onPointerUp"
+        @lostpointercapture="onLostPointerCapture"
+        @contextmenu="onContextMenu"
+        @wheel="onWheel"
+      >
+        <div ref="mediaHostRef" class="media-host"></div>
 
-      <template v-if="isPinching && pinchPoint">
-        <span
-          class="pinch-dot primary"
-          :style="{ left: `${pinchPoint.x * 100}%`, top: `${pinchPoint.y * 100}%` }"
-        ></span>
-        <span
-          class="pinch-dot virtual"
-          :style="{ left: `${(1 - pinchPoint.x) * 100}%`, top: `${(1 - pinchPoint.y) * 100}%` }"
-        ></span>
-      </template>
+        <template v-if="isPinching && pinchPoint">
+          <span
+            class="pinch-dot primary"
+            :style="{ left: `${pinchPoint.x * 100}%`, top: `${pinchPoint.y * 100}%` }"
+          ></span>
+          <span
+            class="pinch-dot virtual"
+            :style="{ left: `${(1 - pinchPoint.x) * 100}%`, top: `${(1 - pinchPoint.y) * 100}%` }"
+          ></span>
+        </template>
 
-      <div v-if="streamState !== 'streaming'" class="stage-overlay">
-        <div class="overlay-badge">
-          <span class="pulse-dot" :class="streamState"></span>
-          <span>{{ statusMessage || '选择设备并开始投屏' }}</span>
+        <div v-if="streamState !== 'streaming'" class="stage-overlay">
+          <div class="overlay-badge">
+            <span class="pulse-dot" :class="streamState"></span>
+            <span>{{ statusMessage || '选择设备并开始投屏' }}</span>
+          </div>
+          <button
+            v-if="serial && !isReconnecting && (streamState === 'idle' || streamState === 'stopped' || streamState === 'error')"
+            class="overlay-start-btn"
+            @pointerdown.stop
+            @click.stop="emit('start-stream')"
+          >
+            ▶ 立即开始投屏
+          </button>
+          <p v-if="decoderError" class="overlay-error">解码器提示: {{ decoderError }}</p>
         </div>
-        <button
-          v-if="serial && !isReconnecting && (streamState === 'idle' || streamState === 'stopped' || streamState === 'error')"
-          class="overlay-start-btn"
-          @pointerdown.stop
-          @click.stop="emit('start-stream')"
-        >
-          ▶ 立即开始投屏
-        </button>
-        <p v-if="decoderError" class="overlay-error">解码器提示: {{ decoderError }}</p>
       </div>
     </div>
 
-    <DeviceDock
-      :serial="serial"
-      :connected="streamState === 'streaming'"
-      @control="emit('control', $event)"
-    />
+    <div ref="dockWrapRef" class="dock-slot">
+      <DeviceDock
+        :serial="serial"
+        :connected="streamState === 'streaming'"
+        @control="emit('control', $event)"
+      />
+    </div>
 
     <div v-if="isDraggingFile" class="drop-overlay">
       <div class="drop-card">释放文件：`.apk` 自动安装，其他文件推送至 `/sdcard/Download/`</div>
@@ -500,6 +638,17 @@ defineExpose({ feedVideoPacket, onSessionResize })
   background-size: 20px 20px;
 }
 
+.stage-canvas-slot {
+  display: contents;
+}
+
+.dock-slot {
+  display: flex;
+  align-items: center;
+  max-height: 100%;
+  flex-shrink: 0;
+}
+
 .paste-catcher {
   position: fixed;
   left: 0;
@@ -515,7 +664,6 @@ defineExpose({ feedVideoPacket, onSessionResize })
 
 .phone-frame {
   position: relative;
-  height: 100%;
   max-height: 100%;
   max-width: 100%;
   background: var(--phone-screen);
@@ -525,7 +673,10 @@ defineExpose({ feedVideoPacket, onSessionResize })
   overflow: hidden;
   touch-action: none;
   user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
   cursor: crosshair;
+  flex-shrink: 0;
 }
 
 .media-host {
@@ -652,5 +803,38 @@ defineExpose({ feedVideoPacket, onSessionResize })
   border-color: #f472b6;
   background: rgba(244, 114, 182, 0.25);
 }
-</style>
 
+@media (max-width: 900px) {
+  .stage-wrapper {
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 6px 8px calc(6px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .stage-canvas-slot {
+    display: flex;
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    width: 100%;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .dock-slot {
+    width: 100%;
+    max-height: none;
+  }
+
+  .phone-frame {
+    border-radius: 16px;
+    border-width: 2px;
+  }
+
+  .overlay-badge {
+    font-size: 12px;
+    padding: 8px 12px;
+  }
+}
+</style>

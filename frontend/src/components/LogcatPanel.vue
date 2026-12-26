@@ -295,5 +295,31 @@ onBeforeUnmount(() => {
   color: var(--text-muted);
   padding: 12px 0;
 }
+
+@media (max-width: 900px) {
+  .logcat-drawer {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 58dvh;
+    z-index: 52;
+    border-top: 1px solid var(--border-strong);
+    border-radius: 16px 16px 0 0;
+    box-shadow: 0 -12px 36px rgba(0, 0, 0, 0.28);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
+  .logcat-actions {
+    width: 100%;
+  }
+
+  .ctrl.search {
+    flex: 1;
+    min-width: 120px;
+    width: auto;
+    font-size: 16px;
+  }
+}
 </style>
 
