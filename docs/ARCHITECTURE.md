@@ -100,6 +100,7 @@
 │   │   │   ├── types.ts         # 解码器统一接口与公共回调定义
 │   │   │   ├── sps.ts           # H.264 Annex-B SPS 解析器（提取 avc1.PPCCLL）
 │   │   │   ├── sps.test.ts      # Annex-B / SPS 解析 Vitest 单元测试
+│   │   │   ├── decoders.test.ts # 解码器无黑屏同尺寸自愈与旋转重建 Vitest 单元测试
 │   │   │   ├── webcodecs.ts     # WebCodecs VideoDecoder 硬件解码器
 │   │   │   └── mse.ts           # JMuxer fMP4 MSE 降级解码器
 │   │   ├── utils/
@@ -155,10 +156,10 @@
     video_codec_options=i-frame-interval=2,max-bframes=0 \
     max_size=<MaxSize> video_bit_rate=<BitRate> max_fps=<MaxFps>
   ```
-- **防花屏与关键帧自愈规范**：
+- **防花屏、无黑屏自愈与跨国弱网调优规范**：
   1. **编码端**：通过 `video_codec_options=i-frame-interval=2,max-bframes=0` 禁用 B 帧并缩短自然关键帧周期至 2 秒。
-  2. **服务端分发**：每个 WebSocket 客户端维护独立的 `waitingForKey` 状态；当发送队列满导致任意帧被丢弃时，立即将该客户端标记为 `waitingForKey = true`（丢弃后续 P 帧直到收到完整 `config + IDR`），并节流向设备下发 `RESET_VIDEO`（冷却 1 秒）触发瞬时关键帧恢复。
-  3. **前端解码端**：`WebCodecs` 与 `MSE` 解码器在触发背压跳帧、解码器异常或收到新 `isConfig` 配置包时，均立即重置 `waitingForKey = true` 并节流发送 `{"type":"action","name":"reset_video"}`，确保参考帧链永不带病解码。
+  2. **服务端分发**：每个 WebSocket 客户端维护独立的 `waitingForKey` 状态；当发送队列满导致任意帧被丢弃时，立即将该客户端标记为 `waitingForKey = true`（丢弃后续 P 帧直到收到完整 `config + IDR`），并节流向设备下发 `RESET_VIDEO`（冷却 2.5 秒，避免公网拥塞时连续重启编码器）；WS 写超时设为 10 秒以容忍跨国 TCP 短时重传。
+  3. **前端解码端与无黑屏自愈**：`WebCodecs`（队列背压阈值 `24`，容忍公网 TCP 丢包重传造成的短时帧突发到达）与 `MSE` 解码器在触发背压跳帧或解码器异常时重置 `waitingForKey = true` 并节流发送 `reset_video`（冷却 3 秒）；收到同分辨率 `session` 事件时**不重复赋值 `canvas.width`/`height` 清空画布、也不销毁重建 `JMuxer`**，保留上一帧画面直至新 IDR 无缝覆盖，仅在真实分辨率变化（横竖屏旋转）时调整画布/重建解码器。
 - ADB 隧道连接：优先通过 ADB Smartsocket 协议直接建立设备隧道（连接 `ADB_SERVER_SOCKET` 或默认 `127.0.0.1:5037`，依次发送 `host:transport:<serial>` 与 `localabstract:scrcpy_<scid>`），无需额外占用的宿主机 `adb forward` 本地端口，天然兼容容器外部 `ADB_SERVER_SOCKET` 代理模式。
 
 ### 3.1 连接握手与视频流协议（`videoSocket` -> Go）
@@ -387,7 +388,7 @@
 
 ### 5.6 前端工作台布局规范
 
-- **极简单行顶栏**：顶栏仅保留品牌状态徽章、设备选择器与刷新、“连接与画质”设置浮层按钮（收纳无线 ADB 连接/一键断开、USB 切无线 5555、分辨率/码率/FPS、解码器与断线重连开关）、Logcat 开关以及“开始/停止投屏”主按钮，防止窄屏折行。
+- **极简单行顶栏**：顶栏仅保留品牌状态徽章、设备选择器与刷新、“连接与画质”设置浮层按钮（收纳无线 ADB 连接/一键断开、USB 切无线 5555、分辨率/码率含 `1 Mbps` 公网省流档/FPS/解码器并持久化至 `localStorage`、断线重连开关）、Logcat 开关以及“开始/停止投屏”主按钮，防止窄屏折行。
 - **贴边物理快捷键条 + 零溢出右侧栏**：将 12 项系统导航与硬件快捷按键收敛为紧邻手机框右侧的单列大号图标 Dock（`DeviceDock.vue`，按钮 `42×38px` / `19px` 图标，增强浅深主题对比度），右侧边栏专注文本发送、双向剪贴板及 APK/文件上传，操作提示收纳进可切换的“?”说明浮层，确保 1080p 屏幕内无垂直溢出滚动条。
 - **中央一键开播与悬浮 Toast**：未投屏状态下在手机中央引导卡片直接提供“开始投屏”入口；成功/错误提示采用右上角悬浮 Toast，不推挤主画布产生布局抖动。
 - **浅色 / 柔和深色双主题切换**：基于全局 CSS 变量（`data-theme="light" | "dark"`，写入 `localStorage` 持久化），默认采用通透高对比浅灰白工作台（带微点阵舞台背景与深色拟真手机边框），顶栏提供一键切换至提亮版 Slate 蓝灰深色主题。

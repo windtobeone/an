@@ -7,6 +7,9 @@ export class MSEDecoderAdapter implements VideoDecoderAdapter {
   private videoEl: HTMLVideoElement | null = null
   private jmuxer: JMuxer | null = null
   private configPayload: Uint8Array | null = null
+  private width = 0
+  private height = 0
+  private hasSessionSize = false
   private waitingForKey = true
   private onFrameDecoded?: () => void
   private onError?: (err: string) => void
@@ -18,8 +21,11 @@ export class MSEDecoderAdapter implements VideoDecoderAdapter {
     this.onRequestKeyframe = callbacks?.onRequestKeyframe
   }
 
-  init(container: HTMLElement, _width: number, _height: number): void {
+  init(container: HTMLElement, width: number, height: number): void {
     this.destroy()
+    this.width = width
+    this.height = height
+    this.hasSessionSize = false
 
     const video = document.createElement('video')
     video.className = 'stream-surface'
@@ -33,7 +39,21 @@ export class MSEDecoderAdapter implements VideoDecoderAdapter {
     this.createJMuxer(video)
   }
 
-  resize(_width: number, _height: number): void {
+  resize(width: number, height: number): void {
+    if (!this.hasSessionSize) {
+      this.width = width
+      this.height = height
+      this.hasSessionSize = true
+      return
+    }
+    if (this.width === width && this.height === height) {
+      // Same resolution (e.g. RESET_VIDEO encoder restart): keep current video frame visible
+      // and wait for the next SPS/PPS + IDR instead of tearing down MediaSource (which flashes black).
+      this.waitingForKey = true
+      return
+    }
+    this.width = width
+    this.height = height
     if (this.videoEl) {
       this.createJMuxer(this.videoEl)
     }
@@ -100,8 +120,8 @@ export class MSEDecoderAdapter implements VideoDecoderAdapter {
       return
     }
     const end = video.buffered.end(video.buffered.length - 1)
-    if (end - video.currentTime > 0.28) {
-      video.currentTime = Math.max(0, end - 0.05)
+    if (end - video.currentTime > 0.55) {
+      video.currentTime = Math.max(0, end - 0.1)
     }
   }
 
@@ -120,6 +140,9 @@ export class MSEDecoderAdapter implements VideoDecoderAdapter {
       this.videoEl = null
     }
     this.configPayload = null
+    this.width = 0
+    this.height = 0
+    this.hasSessionSize = false
     this.waitingForKey = true
   }
 }

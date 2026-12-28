@@ -228,7 +228,7 @@ func (s *Session) broadcastVideoFrame(isConfig, isKeyFrame bool, data []byte) {
 func (s *Session) requestResetVideoThrottled() {
 	now := time.Now().UnixNano()
 	prev := s.lastResetNs.Load()
-	if now-prev < int64(time.Second) {
+	if now-prev < int64(2500*time.Millisecond) {
 		return
 	}
 	if s.lastResetNs.CompareAndSwap(prev, now) {

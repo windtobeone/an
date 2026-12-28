@@ -66,7 +66,7 @@ let lastConfigPayload: Uint8Array | null = null
 
 function requestKeyframeThrottled() {
   const now = Date.now()
-  if (now - lastKeyframeReqMs < 1500) return
+  if (now - lastKeyframeReqMs < 3000) return
   lastKeyframeReqMs = now
   emit('control', { type: 'action', name: 'reset_video' })
 }

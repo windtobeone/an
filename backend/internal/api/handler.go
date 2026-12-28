@@ -651,7 +651,7 @@ func (h *Handler) handleStreamWS(w http.ResponseWriter, r *http.Request) {
 				if !ok {
 					return
 				}
-				_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 				msgType := websocket.TextMessage
 				if msg.IsBinary {
 					msgType = websocket.BinaryMessage
@@ -660,7 +660,7 @@ func (h *Handler) handleStreamWS(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 			case <-ticker.C:
-				_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 				if err := conn.WriteMessage(websocket.PingMessage, nil); err != nil {
 					return
 				}

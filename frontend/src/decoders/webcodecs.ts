@@ -38,13 +38,21 @@ export class WebCodecsDecoderAdapter implements VideoDecoderAdapter {
   }
 
   resize(width: number, height: number): void {
-    this.width = width
-    this.height = height
-    if (this.canvas) {
-      this.canvas.width = Math.max(1, width)
-      this.canvas.height = Math.max(1, height)
+    const nextW = Math.max(1, width)
+    const nextH = Math.max(1, height)
+    const dimensionsChanged = this.width !== nextW || this.height !== nextH
+    this.width = nextW
+    this.height = nextH
+    // Avoid reassigning identical canvas dimensions: per HTML5 spec any assignment
+    // to canvas.width/height clears the pixel buffer and causes a black flash on
+    // encoder resets (e.g. RESET_VIDEO over high-latency WAN links).
+    if (this.canvas && (this.canvas.width !== nextW || this.canvas.height !== nextH)) {
+      this.canvas.width = nextW
+      this.canvas.height = nextH
     }
-    this.configured = false
+    if (dimensionsChanged) {
+      this.configured = false
+    }
     this.waitingForKey = true
   }
 
@@ -82,8 +90,9 @@ export class WebCodecsDecoderAdapter implements VideoDecoderAdapter {
       return
     }
 
-    // Backpressure protection: drop P-frames if decoder queue builds up and resync on next IDR
-    if (this.decoder.decodeQueueSize > 8 && !isKeyFrame) {
+    // Backpressure protection: absorb WAN TCP arrival bursts up to 24 frames,
+    // only dropping P-frames if decoder genuinely falls far behind.
+    if (this.decoder.decodeQueueSize > 24 && !isKeyFrame) {
       this.waitingForKey = true
       this.onRequestKeyframe?.()
       return

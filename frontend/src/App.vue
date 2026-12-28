@@ -27,10 +27,60 @@ const health = ref<HealthResponse | null>(null)
 const notice = ref('')
 const errorMsg = ref('')
 
-const maxSize = ref(1080)
-const bitRate = ref(4000000)
-const maxFps = ref(60)
-const preferredDecoder = ref<'auto' | DecoderKind>('auto')
+interface StreamPrefs {
+  maxSize: number
+  bitRate: number
+  maxFps: number
+  preferredDecoder: 'auto' | DecoderKind
+}
+
+const VALID_MAX_SIZES = new Set([720, 1080, 1440])
+const VALID_BIT_RATES = new Set([1000000, 2000000, 4000000, 8000000])
+const VALID_MAX_FPS = new Set([30, 60])
+const VALID_DECODERS = new Set<'auto' | DecoderKind>(['auto', 'webcodecs', 'mse'])
+
+function readStreamPrefs(): StreamPrefs {
+  const defaults: StreamPrefs = {
+    maxSize: 1080,
+    bitRate: 4000000,
+    maxFps: 60,
+    preferredDecoder: 'auto'
+  }
+  try {
+    const raw = localStorage.getItem('awd-stream-prefs')
+    if (!raw) return defaults
+    const parsed = JSON.parse(raw) as Partial<StreamPrefs>
+    return {
+      maxSize: VALID_MAX_SIZES.has(Number(parsed.maxSize)) ? Number(parsed.maxSize) : defaults.maxSize,
+      bitRate: VALID_BIT_RATES.has(Number(parsed.bitRate)) ? Number(parsed.bitRate) : defaults.bitRate,
+      maxFps: VALID_MAX_FPS.has(Number(parsed.maxFps)) ? Number(parsed.maxFps) : defaults.maxFps,
+      preferredDecoder:
+        parsed.preferredDecoder && VALID_DECODERS.has(parsed.preferredDecoder)
+          ? parsed.preferredDecoder
+          : defaults.preferredDecoder
+    }
+  } catch {
+    return defaults
+  }
+}
+
+function saveStreamPrefs(prefs: StreamPrefs) {
+  try {
+    localStorage.setItem('awd-stream-prefs', JSON.stringify(prefs))
+  } catch {
+    // Ignore storage errors in restricted browser modes
+  }
+}
+
+const initialPrefs = readStreamPrefs()
+const maxSize = ref(initialPrefs.maxSize)
+const bitRate = ref(initialPrefs.bitRate)
+const maxFps = ref(initialPrefs.maxFps)
+const preferredDecoder = ref<'auto' | DecoderKind>(initialPrefs.preferredDecoder)
+
+watch([maxSize, bitRate, maxFps, preferredDecoder], ([ms, br, fpsVal, dec]) => {
+  saveStreamPrefs({ maxSize: ms, bitRate: br, maxFps: fpsVal, preferredDecoder: dec })
+})
 const activeDecoder = ref<DecoderKind>('webcodecs')
 const webCodecsSupported = canUseWebCodecs()
 const deviceClipboard = ref('')
@@ -629,6 +679,7 @@ onBeforeUnmount(() => {
                   <label class="field">
                     <span>视频码率</span>
                     <select v-model.number="bitRate" @change="applyStreamConfig">
+                      <option :value="1000000">1 Mbps (公网省流)</option>
                       <option :value="2000000">2 Mbps</option>
                       <option :value="4000000">4 Mbps</option>
                       <option :value="8000000">8 Mbps</option>
