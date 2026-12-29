@@ -23,6 +23,7 @@ const emit = defineEmits<{
   (e: 'fps-update', fps: number): void
   (e: 'file-drop', file: File): void
   (e: 'start-stream'): void
+  (e: 'decoder-backpressure'): void
 }>()
 
 const stageWrapRef = ref<HTMLElement | null>(null)
@@ -65,6 +66,7 @@ let pasteFocusTimer: number | null = null
 let lastConfigPayload: Uint8Array | null = null
 
 function requestKeyframeThrottled() {
+  emit('decoder-backpressure')
   const now = Date.now()
   if (now - lastKeyframeReqMs < 3000) return
   lastKeyframeReqMs = now

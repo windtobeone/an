@@ -166,20 +166,69 @@ func (s *Session) writeControl(payload []byte) error {
 	return err
 }
 
+const (
+	congestionWindow         = 10 * time.Second
+	congestionDropThreshold  = 6
+	congestionNotifyCooldown = 15 * time.Second
+)
+
+func (c *Client) recordDrop(now time.Time) {
+	c.dropMu.Lock()
+	if c.dropWindowStart.IsZero() || now.Sub(c.dropWindowStart) > congestionWindow {
+		c.dropWindowStart = now
+		c.dropsInWindow = 1
+	} else {
+		c.dropsInWindow++
+	}
+	if c.dropsInWindow >= congestionDropThreshold &&
+		(c.lastCongestionAt.IsZero() || now.Sub(c.lastCongestionAt) >= congestionNotifyCooldown) {
+		c.pendingCongestion.Store(int32(c.dropsInWindow))
+		c.dropsInWindow = 0
+		c.dropWindowStart = now
+		c.lastCongestionAt = now
+	}
+	c.dropMu.Unlock()
+}
+
+func (c *Client) flushPendingCongestion() {
+	drops := c.pendingCongestion.Load()
+	if drops <= 0 {
+		return
+	}
+	data, err := json.Marshal(CongestionEvent{
+		Type:          "congestion",
+		DroppedFrames: int(drops),
+		WindowSec:     int(congestionWindow / time.Second),
+	})
+	if err != nil {
+		c.pendingCongestion.Store(0)
+		return
+	}
+	select {
+	case c.Send <- OutgoingMessage{IsBinary: false, Data: data}:
+		c.pendingCongestion.Store(0)
+	default:
+	}
+}
+
 // broadcastVideoFrame fans out video frames while protecting each client's
 // H.264 reference chain: if a client drops any frame due to backpressure, it
 // skips subsequent delta frames until a fresh keyframe arrives.
 func (s *Session) broadcastVideoFrame(isConfig, isKeyFrame bool, data []byte) {
 	needReset := false
+	now := time.Now()
 
 	s.mu.RLock()
 	configFrame := s.configFrame
 	for c := range s.clients {
+		c.flushPendingCongestion()
+
 		if isConfig {
 			select {
 			case c.Send <- OutgoingMessage{IsBinary: true, Data: data}:
 			default:
 				c.waitingForKey.Store(true)
+				c.recordDrop(now)
 				needReset = true
 			}
 			continue
@@ -192,12 +241,14 @@ func (s *Session) broadcastVideoFrame(isConfig, isKeyFrame bool, data []byte) {
 			// Ensure client has latest SPS/PPS before accepting the recovery IDR frame.
 			if len(configFrame) > 0 {
 				if cap(c.Send)-len(c.Send) < 2 {
+					c.recordDrop(now)
 					needReset = true
 					continue
 				}
 				select {
 				case c.Send <- OutgoingMessage{IsBinary: true, Data: configFrame}:
 				default:
+					c.recordDrop(now)
 					needReset = true
 					continue
 				}
@@ -206,6 +257,7 @@ func (s *Session) broadcastVideoFrame(isConfig, isKeyFrame bool, data []byte) {
 			case c.Send <- OutgoingMessage{IsBinary: true, Data: data}:
 				c.waitingForKey.Store(false)
 			default:
+				c.recordDrop(now)
 				needReset = true
 			}
 			continue
@@ -215,6 +267,7 @@ func (s *Session) broadcastVideoFrame(isConfig, isKeyFrame bool, data []byte) {
 		case c.Send <- OutgoingMessage{IsBinary: true, Data: data}:
 		default:
 			c.waitingForKey.Store(true)
+			c.recordDrop(now)
 			needReset = true
 		}
 	}

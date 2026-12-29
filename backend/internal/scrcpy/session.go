@@ -89,6 +89,13 @@ type ClipboardEvent struct {
 	Text string `json:"text"`
 }
 
+// CongestionEvent is sent to a single WebSocket client when sustained outbound drops occur.
+type CongestionEvent struct {
+	Type          string `json:"type"`
+	DroppedFrames int    `json:"droppedFrames"`
+	WindowSec     int    `json:"windowSec"`
+}
+
 // ClientMessage represents an incoming JSON control message from the browser.
 type ClientMessage struct {
 	Type      string  `json:"type"`
@@ -118,8 +125,13 @@ type OutgoingMessage struct {
 
 // Client represents one subscribed WebSocket viewer/controller.
 type Client struct {
-	Send          chan OutgoingMessage
-	waitingForKey atomic.Bool
+	Send              chan OutgoingMessage
+	waitingForKey     atomic.Bool
+	dropMu            sync.Mutex
+	dropWindowStart   time.Time
+	dropsInWindow     int
+	lastCongestionAt  time.Time
+	pendingCongestion atomic.Int32
 }
 
 // Session manages one active scrcpy-server process and its subscribed WebSocket clients.

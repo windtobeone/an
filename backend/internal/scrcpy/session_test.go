@@ -193,3 +193,48 @@ func TestSessionManagerCloseAll(t *testing.T) {
 	}
 }
 
+func TestPerClientCongestionSignalIsolation(t *testing.T) {
+	pFrame := EncodeWSVideoFrame(false, false, 100, []byte{0x00, 0x00, 0x00, 0x01, 0x41})
+	idr := EncodeWSVideoFrame(false, true, 200, []byte{0x00, 0x00, 0x00, 0x01, 0x65})
+
+	slowClient := &Client{Send: make(chan OutgoingMessage, 1)}
+	fastClient := &Client{Send: make(chan OutgoingMessage, 32)}
+	sess := &Session{
+		clients: map[*Client]struct{}{
+			slowClient: {},
+			fastClient: {},
+		},
+	}
+
+	// Fill slow client's 1-slot buffer, then trigger sustained drops (>= congestionDropThreshold)
+	sess.broadcastVideoFrame(false, false, pFrame)
+	for i := 0; i < congestionDropThreshold; i++ {
+		sess.broadcastVideoFrame(false, true, idr)
+	}
+
+	// Drain slowClient's video frame so pending congestion JSON can flush on next tick
+	<-slowClient.Send
+	sess.broadcastVideoFrame(false, false, pFrame)
+
+	var gotCongestion bool
+	for len(slowClient.Send) > 0 {
+		msg := <-slowClient.Send
+		if !msg.IsBinary && string(msg.Data) != "" {
+			if len(msg.Data) > 0 && string(msg.Data[:20]) == `{"type":"congestion"` {
+				gotCongestion = true
+			}
+		}
+	}
+	if !gotCongestion {
+		t.Fatalf("expected slowClient to receive congestion event after sustained drops")
+	}
+
+	// fastClient must NEVER receive a congestion event
+	for len(fastClient.Send) > 0 {
+		msg := <-fastClient.Send
+		if !msg.IsBinary {
+			t.Fatalf("fastClient unexpectedly received non-binary message: %s", string(msg.Data))
+		}
+	}
+}
+

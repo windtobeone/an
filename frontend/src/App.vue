@@ -7,6 +7,17 @@ import StreamStage from './components/StreamStage.vue'
 import { canUseWebCodecs, type DecoderKind } from './decoders/types'
 import { fetchJSON } from './utils/http'
 import {
+  VALID_BIT_RATES,
+  VALID_DECODERS,
+  VALID_MAX_FPS,
+  VALID_MAX_SIZES,
+  defaultStreamPrefsForHost,
+  getNextLowerQualityTier,
+  isPrivateOrLocalHost,
+  type QualityTier,
+  type StreamPrefs
+} from './utils/streamQuality'
+import {
   WS_FLAG_CONFIG,
   WS_FLAG_KEYFRAME,
   type AdbDevice,
@@ -27,25 +38,10 @@ const health = ref<HealthResponse | null>(null)
 const notice = ref('')
 const errorMsg = ref('')
 
-interface StreamPrefs {
-  maxSize: number
-  bitRate: number
-  maxFps: number
-  preferredDecoder: 'auto' | DecoderKind
-}
-
-const VALID_MAX_SIZES = new Set([720, 1080, 1440])
-const VALID_BIT_RATES = new Set([1000000, 2000000, 4000000, 8000000])
-const VALID_MAX_FPS = new Set([30, 60])
-const VALID_DECODERS = new Set<'auto' | DecoderKind>(['auto', 'webcodecs', 'mse'])
+const isLanAccess = isPrivateOrLocalHost(window.location.hostname)
 
 function readStreamPrefs(): StreamPrefs {
-  const defaults: StreamPrefs = {
-    maxSize: 1080,
-    bitRate: 4000000,
-    maxFps: 60,
-    preferredDecoder: 'auto'
-  }
+  const defaults = defaultStreamPrefsForHost(window.location.hostname)
   try {
     const raw = localStorage.getItem('awd-stream-prefs')
     if (!raw) return defaults
@@ -57,7 +53,9 @@ function readStreamPrefs(): StreamPrefs {
       preferredDecoder:
         parsed.preferredDecoder && VALID_DECODERS.has(parsed.preferredDecoder)
           ? parsed.preferredDecoder
-          : defaults.preferredDecoder
+          : defaults.preferredDecoder,
+      autoDowngrade:
+        typeof parsed.autoDowngrade === 'boolean' ? parsed.autoDowngrade : defaults.autoDowngrade
     }
   } catch {
     return defaults
@@ -73,13 +71,37 @@ function saveStreamPrefs(prefs: StreamPrefs) {
 }
 
 const initialPrefs = readStreamPrefs()
+let savedManualPrefs: StreamPrefs = { ...initialPrefs }
 const maxSize = ref(initialPrefs.maxSize)
 const bitRate = ref(initialPrefs.bitRate)
 const maxFps = ref(initialPrefs.maxFps)
 const preferredDecoder = ref<'auto' | DecoderKind>(initialPrefs.preferredDecoder)
+const autoDowngrade = ref(initialPrefs.autoDowngrade)
+const suggestedTier = ref<QualityTier | null>(null)
 
-watch([maxSize, bitRate, maxFps, preferredDecoder], ([ms, br, fpsVal, dec]) => {
-  saveStreamPrefs({ maxSize: ms, bitRate: br, maxFps: fpsVal, preferredDecoder: dec })
+const AUTO_DOWNGRADE_COOLDOWN_MS = 60_000
+let lastAutoDowngradeMs = 0
+let congestionBannerDismissUntilMs = 0
+let decoderBackpressureTimes: number[] = []
+
+function persistManualPrefs() {
+  savedManualPrefs = {
+    maxSize: maxSize.value,
+    bitRate: bitRate.value,
+    maxFps: maxFps.value,
+    preferredDecoder: preferredDecoder.value,
+    autoDowngrade: autoDowngrade.value
+  }
+  saveStreamPrefs(savedManualPrefs)
+}
+
+watch([preferredDecoder, autoDowngrade], ([dec, autoDg]) => {
+  savedManualPrefs = {
+    ...savedManualPrefs,
+    preferredDecoder: dec,
+    autoDowngrade: autoDg
+  }
+  saveStreamPrefs(savedManualPrefs)
 })
 const activeDecoder = ref<DecoderKind>('webcodecs')
 const webCodecsSupported = canUseWebCodecs()
@@ -446,6 +468,8 @@ function startStream() {
             // Browser may deny background writeText when tab isn't focused; text remains in toolbar.
           })
         }
+      } else if (msg.type === 'congestion') {
+        handleNetworkCongestion()
       }
       return
     }
@@ -482,6 +506,8 @@ function stopStream() {
   reconnectAttempts = 0
   clearReconnectTimer()
   closeActiveSocket()
+  suggestedTier.value = null
+  decoderBackpressureTimes = []
   streamState.value = 'idle'
   statusMessage.value = '已停止投屏'
   width.value = 0
@@ -502,6 +528,66 @@ function applyStreamConfig() {
       bitRate: bitRate.value,
       maxFps: maxFps.value
     })
+  }
+}
+
+function onManualStreamConfigChange() {
+  suggestedTier.value = null
+  decoderBackpressureTimes = []
+  persistManualPrefs()
+  applyStreamConfig()
+}
+
+function applyQualityTier(tier: QualityTier, persist: boolean) {
+  maxSize.value = tier.maxSize
+  bitRate.value = tier.bitRate
+  maxFps.value = tier.maxFps
+  suggestedTier.value = null
+  decoderBackpressureTimes = []
+  if (persist) {
+    persistManualPrefs()
+  }
+  applyStreamConfig()
+}
+
+function dismissCongestionBanner() {
+  suggestedTier.value = null
+  congestionBannerDismissUntilMs = Date.now() + AUTO_DOWNGRADE_COOLDOWN_MS
+}
+
+function handleNetworkCongestion() {
+  if (streamState.value !== 'streaming') return
+  const nextTier = getNextLowerQualityTier({
+    maxSize: maxSize.value,
+    bitRate: bitRate.value,
+    maxFps: maxFps.value
+  })
+  if (!nextTier) {
+    suggestedTier.value = null
+    return
+  }
+
+  const now = Date.now()
+  if (autoDowngrade.value && now - lastAutoDowngradeMs >= AUTO_DOWNGRADE_COOLDOWN_MS) {
+    lastAutoDowngradeMs = now
+    applyQualityTier(nextTier, false)
+    notice.value = `检测到网络持续拥塞，已自动切换至 ${nextTier.label}（60 秒冷却）`
+    return
+  }
+
+  if (now >= congestionBannerDismissUntilMs) {
+    suggestedTier.value = nextTier
+  }
+}
+
+function onDecoderBackpressure() {
+  if (streamState.value !== 'streaming') return
+  const now = Date.now()
+  decoderBackpressureTimes.push(now)
+  decoderBackpressureTimes = decoderBackpressureTimes.filter((t) => now - t <= 10_000)
+  if (decoderBackpressureTimes.length >= 3) {
+    decoderBackpressureTimes = []
+    handleNetworkCongestion()
   }
 }
 
@@ -666,11 +752,14 @@ onBeforeUnmount(() => {
               </div>
 
               <div class="popover-section">
-                <div class="popover-title">视频流与解码设置</div>
+                <div class="popover-title">
+                  视频流与解码设置（{{ isLanAccess ? '内网直连' : '公网入口' }}独立记忆）
+                </div>
                 <div class="grid-2">
                   <label class="field">
                     <span>分辨率上限</span>
-                    <select v-model.number="maxSize" @change="applyStreamConfig">
+                    <select v-model.number="maxSize" @change="onManualStreamConfigChange">
+                      <option :value="540">540p (极速)</option>
                       <option :value="720">720p</option>
                       <option :value="1080">1080p</option>
                       <option :value="1440">1440p</option>
@@ -678,7 +767,8 @@ onBeforeUnmount(() => {
                   </label>
                   <label class="field">
                     <span>视频码率</span>
-                    <select v-model.number="bitRate" @change="applyStreamConfig">
+                    <select v-model.number="bitRate" @change="onManualStreamConfigChange">
+                      <option :value="500000">500 Kbps (极速)</option>
                       <option :value="1000000">1 Mbps (公网省流)</option>
                       <option :value="2000000">2 Mbps</option>
                       <option :value="4000000">4 Mbps</option>
@@ -687,7 +777,8 @@ onBeforeUnmount(() => {
                   </label>
                   <label class="field">
                     <span>最大帧率</span>
-                    <select v-model.number="maxFps" @change="applyStreamConfig">
+                    <select v-model.number="maxFps" @change="onManualStreamConfigChange">
+                      <option :value="20">20 FPS</option>
                       <option :value="30">30 FPS</option>
                       <option :value="60">60 FPS</option>
                     </select>
@@ -703,6 +794,10 @@ onBeforeUnmount(() => {
                     </select>
                   </label>
                 </div>
+                <label class="reconnect-toggle">
+                  <input v-model="autoDowngrade" type="checkbox" />
+                  <span>持续卡顿自动降档（60 秒冷却，只降不升）</span>
+                </label>
                 <label class="reconnect-toggle">
                   <input v-model="autoReconnect" type="checkbox" />
                   <span>USB 插拔或断线后自动重连</span>
@@ -770,6 +865,15 @@ onBeforeUnmount(() => {
     </div>
 
     <div class="main-column">
+      <div v-if="suggestedTier && streamState === 'streaming'" class="congestion-bar">
+        <span>⚠ 当前网络持续较慢，建议降画质减少卡顿：</span>
+        <div class="congestion-actions">
+          <button class="btn-downgrade" @click="applyQualityTier(suggestedTier, true)">
+            切换至 {{ suggestedTier.label }}
+          </button>
+          <button class="btn-dismiss" @click="dismissCongestionBanner">忽略</button>
+        </div>
+      </div>
       <main class="workspace">
         <StreamStage
           ref="stageRef"
@@ -785,6 +889,7 @@ onBeforeUnmount(() => {
           @fps-update="fps = $event"
           @file-drop="handleFileUpload"
           @start-stream="startStream"
+          @decoder-backpressure="onDecoderBackpressure"
         />
         <DeviceToolbar
           :serial="selectedSerial"
@@ -1083,6 +1188,45 @@ button:disabled {
   min-height: 0;
   display: flex;
   position: relative;
+}
+
+.congestion-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 14px;
+  background: var(--badge-mse-bg);
+  border-bottom: 1px solid var(--badge-mse-border);
+  color: var(--badge-mse-text);
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+.congestion-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.btn-downgrade {
+  background: #d97706;
+  border-color: #f59e0b;
+  color: #fff;
+  font-weight: 600;
+  padding: 4px 10px;
+}
+
+.btn-downgrade:hover:not(:disabled) {
+  background: #b45309;
+}
+
+.btn-dismiss {
+  background: transparent;
+  border-color: var(--badge-mse-border);
+  color: inherit;
+  padding: 4px 8px;
 }
 
 @media (max-width: 900px) {

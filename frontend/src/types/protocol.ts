@@ -38,7 +38,13 @@ export interface ClipboardEvent {
   text: string
 }
 
-export type ServerTextEvent = SessionEvent | StatusEvent | ClipboardEvent
+export interface CongestionEvent {
+  type: 'congestion'
+  droppedFrames: number
+  windowSec: number
+}
+
+export type ServerTextEvent = SessionEvent | StatusEvent | ClipboardEvent | CongestionEvent
 
 export type LogcatServerEvent =
   | {
